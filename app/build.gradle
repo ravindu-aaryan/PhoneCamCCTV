@@ -1,0 +1,28 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.phonecam.cctv'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.phonecam.cctv'
+        minSdk 21          // Android 5.0 and newer
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    lint {
+        abortOnError false
+    }
+}
+
+// No dependencies on purpose: the app uses only the Android framework,
+// so the APK stays tiny and runs well on old phones.

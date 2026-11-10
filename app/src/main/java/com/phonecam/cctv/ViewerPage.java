@@ -1,0 +1,55 @@
+package com.phonecam.cctv;
+
+/** The web page shown to anyone who opens the camera address in a browser. */
+final class ViewerPage {
+
+    private ViewerPage() {
+    }
+
+    static final String HTML = "<!DOCTYPE html>\n"
+            + "<html lang=\"en\"><head><meta charset=\"utf-8\">\n"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+            + "<title>PhoneCam CCTV</title>\n"
+            + "<style>\n"
+            + "html,body{margin:0;height:100%;background:#000;color:#eee;font-family:system-ui,sans-serif;overflow:hidden}\n"
+            + "#v{position:absolute;top:50%;left:50%;max-width:100vw;max-height:100vh;transform:translate(-50%,-50%)}\n"
+            + "#v.r1{transform:translate(-50%,-50%) rotate(90deg);max-width:100vh;max-height:100vw}\n"
+            + "#v.r2{transform:translate(-50%,-50%) rotate(180deg)}\n"
+            + "#v.r3{transform:translate(-50%,-50%) rotate(270deg);max-width:100vh;max-height:100vw}\n"
+            + "#bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:8px;justify-content:center;"
+            + "padding:10px;background:rgba(0,0,0,.55);flex-wrap:wrap}\n"
+            + "button,a.b{font-size:15px;padding:10px 14px;border:1px solid #555;border-radius:8px;"
+            + "background:#1c1c1c;color:#eee;text-decoration:none;cursor:pointer}\n"
+            + "button:active,a.b:active{background:#333}\n"
+            + "#msg{position:fixed;top:10px;left:10px;font-size:13px;background:rgba(0,0,0,.55);"
+            + "padding:4px 8px;border-radius:6px}\n"
+            + "</style></head><body>\n"
+            + "<img id=\"v\" alt=\"Live camera\">\n"
+            + "<div id=\"msg\">Connecting…</div>\n"
+            + "<div id=\"bar\">\n"
+            + "<button id=\"rot\">Rotate</button>\n"
+            + "<button id=\"torch\">Light on</button>\n"
+            + "<a class=\"b\" id=\"snap\" href=\"/snapshot.jpg\" download=\"snapshot.jpg\">Save photo</a>\n"
+            + "<button id=\"full\">Full screen</button>\n"
+            + "</div>\n"
+            + "<script>\n"
+            + "var v=document.getElementById('v'),msg=document.getElementById('msg');\n"
+            + "var r=0;try{r=parseInt(localStorage.getItem('rot')||'0',10)||0}catch(e){}\n"
+            + "function applyRot(){v.className='r'+r}\n"
+            + "function connect(){msg.textContent='Connecting…';v.src='/video?t='+Date.now()}\n"
+            + "v.onload=function(){msg.textContent='Live'};\n"
+            + "v.onerror=function(){msg.textContent='Camera offline – retrying';setTimeout(connect,3000)};\n"
+            + "document.getElementById('rot').onclick=function(){r=(r+1)%4;applyRot();"
+            + "try{localStorage.setItem('rot',r)}catch(e){}};\n"
+            + "var lit=false,tb=document.getElementById('torch');\n"
+            + "tb.onclick=function(){var want=!lit;fetch('/torch?on='+(want?1:0)).then(function(x){return x.text()})"
+            + ".then(function(t){if(t==='unsupported'){tb.textContent='No light';return}"
+            + "lit=want;tb.textContent=lit?'Light off':'Light on'}).catch(function(){})};\n"
+            + "document.getElementById('snap').onclick=function(){"
+            + "this.download='camera-'+new Date().toISOString().replace(/[:.]/g,'-')+'.jpg'};\n"
+            + "document.getElementById('full').onclick=function(){var d=document.documentElement;"
+            + "if(document.fullscreenElement){document.exitFullscreen()}"
+            + "else if(d.requestFullscreen){d.requestFullscreen()}};\n"
+            + "applyRot();connect();\n"
+            + "</script></body></html>\n";
+}
