@@ -1,58 +1,135 @@
-# PhoneCam CCTV
+# PhoneCam
 
-Turns an old Android phone (Android 5.0 or newer) into a Wi-Fi security camera.
-The phone runs a small web server; you watch the live picture in any browser on
-the same Wi-Fi. No account, no cloud, no extra app on the viewing device.
+Turns an old Android phone into a Wi-Fi security camera. A second phone (or any
+computer) on the same Wi-Fi shows the live picture. No account, no cloud, and
+no monthly fee.
 
-## Build the APK
+You need two apps:
 
-**Option A – Android Studio (easiest)**
+- **PhoneCam Camera** goes on the **old phone** (the one that watches).
+- **PhoneCam Viewer** goes on the **new phone** (the one you watch with).
 
-1. Install Android Studio and choose *Open*, then pick this folder.
-2. Wait for the first sync to finish (it downloads the build tools).
-3. Plug in the old phone with USB debugging on and press *Run*,
-   or use *Build > Build APK(s)* and copy `app/build/outputs/apk/debug/app-debug.apk`
-   to the phone.
+Android 5.0 or newer is needed.
 
-**Option B – command line** (needs JDK 17+ and the Android SDK)
+## Get the apps
 
-    ./gradlew assembleDebug
+The apps are built automatically by GitHub, so you do not need to install any
+developer tools.
 
-**Option C – no tools installed**
+1. Go to the project's GitHub page and sign in to GitHub.
+2. Click the **Actions** tab.
+3. Click the latest green (successful) **Build APKs** run.
+4. Under **Artifacts**, download **PhoneCam-APKs**. This is a zip file.
+5. Unzip it. You now have `PhoneCam-Camera.apk` and `PhoneCam-Viewer.apk`.
+6. Copy each file to its phone.
+7. On each phone, tap the file to install it. If asked, allow installing
+   from unknown apps.
 
-Upload this folder to a GitHub repository. The included workflow
-(`.github/workflows/build-apk.yml`) builds the APK; download it from the
-*Actions* tab under *Artifacts*.
+Downloads from GitHub expire after 90 days. To get fresh ones, go to
+**Actions > Build APKs > Run workflow**, then download again.
 
-## Use it
+## Set up the old phone (camera)
 
-1. Connect the old phone to your Wi-Fi and open **PhoneCam CCTV**.
-2. Pick the camera and quality, set a password, press **Start camera**
-   and allow the camera permission.
-3. The app shows an address such as `http://192.168.1.23:8080`.
-   Open it in a browser on another phone or computer on the same Wi-Fi.
-4. You can switch the old phone's screen off; the camera keeps running.
+1. Connect the old phone to your Wi-Fi.
+2. Open **PhoneCam Camera**. If you had the older **PhoneCam CCTV** app, this
+   one installs over it and replaces it.
+3. Choose your settings:
+   - **Camera name**
+   - **Back or front camera**
+   - **Quality**: 480, 720 or 1080
+   - **Frames per second**: 5 to 30
+   - **Password** (optional, but recommended)
+   - **Port** (the default is 8080; you can leave it)
+4. Press **Start camera** and allow the camera permission.
+5. The app shows its address, for example `http://192.168.1.23:8080`.
+   Write it down. You may need it in step 4 below.
+6. You can turn the screen off. The camera keeps running.
 
-Viewer page buttons: Rotate, Light on/off (phone flashlight), Save photo, Full screen.
+## Watch on the new phone (viewer)
 
-Other addresses, handy for NVR software or VLC:
+1. Connect the new phone to the **same Wi-Fi** as the old phone.
+2. Open **PhoneCam Viewer**. It searches for cameras on your Wi-Fi.
+3. If you see no camera, press **Scan again**.
+4. If the camera still does not appear, press **Add by address**. Type the
+   address the camera app shows, including the `:8080` part.
+5. Tap the camera to watch it.
+6. If the camera has a password, the app asks for it. The app remembers it.
 
-| Address          | What it gives            |
-|------------------|--------------------------|
-| `/video`         | Live MJPEG stream        |
-| `/snapshot.jpg`  | One still image          |
-| `/torch?on=1`    | Flashlight on (`0` = off)|
+To remove a saved camera, or to change its password, press and hold the
+camera in the list.
+
+### Viewer controls
+
+Tap the video to hide or show the controls. The controls are:
+
+- Switch between front and back camera
+- Light (flash) on or off
+- Quality
+- Frames per second
+- Pause and resume
+- Rotate the picture
+- Zoom slider (only if the phone supports zoom)
+- **Snapshot**: saves a photo to the gallery in **Pictures/PhoneCam**
+
+The screen also shows whether the video is live or still connecting, the
+frame rate, the camera phone's battery level and whether it is charging, and
+how many viewers are connected.
+
+## Watch from a computer or browser
+
+Any phone, tablet or computer on the same Wi-Fi can still watch in a web
+browser. Open the camera's address (for example `http://192.168.1.23:8080`)
+and enter the password if you set one.
+
+## Troubleshooting
+
+If the viewer finds nothing, or the browser says the site can't be reached:
+
+1. Check that both phones are on the **same Wi-Fi name**. Mobile data does
+   not count, and neither does a guest Wi-Fi network. A different router or
+   Wi-Fi extender with a different network name will also not work.
+2. While testing, turn off **mobile data** and any **VPN** on both phones.
+3. Check that the camera app says **Camera is on**.
+4. In your router settings, make sure **AP isolation**, **client isolation**
+   or **wireless isolation** is **off**. These settings stop devices from
+   seeing each other.
+5. In the viewer, try **Add by address** and type the exact address the
+   camera app shows, including `:8080`.
 
 ## Tips for running all day
 
-- Keep the phone on a charger.
-- In *Settings > Battery*, set the app to *Unrestricted* / *Don't optimise*.
-- In your router, reserve a fixed IP address for the phone so the address never changes.
-- 480p is the smoothest choice on very old phones.
+- Keep the old phone plugged into a charger.
+- Go to **Settings > Battery** and set **PhoneCam Camera** to
+  **Unrestricted** or **Don't optimise**. This stops Android from shutting
+  the camera off.
+- In your router, reserve a fixed IP address for the old phone, so its
+  address never changes.
+- On very old phones, **480p** and **10 fps** are the smoothest choice.
 
 ## Good to know
 
-- Video only: there is no sound and nothing is recorded on the phone.
-- The stream is plain HTTP, protected only by the optional password. Use it on
-  a home Wi-Fi you trust; do not forward the port to the internet.
-- After the phone restarts, open the app and press Start again.
+- **Video only.** There is no sound, and nothing is recorded on the phone.
+- **Keep it on your home Wi-Fi.** The connection is not encrypted. The
+  password is the only protection. Do not open the port to the internet.
+- **After a restart,** open PhoneCam Camera and press **Start camera** again.
+
+## For developers
+
+- The code has three parts: `camera/` (the camera app), `viewer/` (the viewer
+  app) and `protocol/` (the shared rules both apps use).
+- The protocol is described in `docs/PROTOCOL.md`.
+- To build and test, you need JDK 17 and the Android SDK. Then run:
+
+  ```
+  ./gradlew :protocol:selfTest assembleDebug
+  ```
+
+- Besides the browser page, the camera serves these addresses (useful for
+  NVR software or VLC):
+
+  | Address           | What it gives          |
+  |-------------------|------------------------|
+  | `/video`          | Live MJPEG stream      |
+  | `/snapshot.jpg`   | One still image        |
+  | `/api/status`     | Status as JSON         |
+  | `/api/control`    | Change settings        |
