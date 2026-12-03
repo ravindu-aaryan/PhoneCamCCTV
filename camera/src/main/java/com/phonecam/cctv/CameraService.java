@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.ImageFormat;
@@ -14,7 +15,10 @@ import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.YuvImage;
 import android.hardware.Camera;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -23,8 +27,15 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
 
+import com.phonecam.protocol.Protocol;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Keeps the camera and the web server alive while the screen is off.
@@ -39,6 +50,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public static final String KEY_PASSWORD = "password";
     public static final String KEY_FRONT = "front";
     public static final String KEY_HEIGHT = "height";
+    public static final String KEY_FPS = "fps";
+    public static final String KEY_NAME = "name";
 
     public static volatile boolean running;
     public static volatile String lastError;
@@ -46,7 +59,6 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private static final String TAG = "PhoneCamCCTV";
     private static final String CHANNEL = "camera";
     private static final int NOTIFICATION_ID = 1;
-    private static final long MIN_FRAME_INTERVAL_MS = 66; // about 15 frames per second
     private static final int JPEG_QUALITY = 70;
 
     private final FrameHub hub = new FrameHub();
@@ -55,21 +67,36 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private HandlerThread cameraThread;
     private Handler cameraHandler;
     private MjpegServer server;
+    private DiscoveryResponder discovery;
+    private NsdManager nsdManager;
+    private NsdManager.RegistrationListener nsdListener;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
     // Only touched on the camera thread.
     private Camera camera;
     private SurfaceTexture texture;
-    private int frameWidth;
-    private int frameHeight;
     private long lastEncodeMs;
-    private boolean torchOn;
     private boolean stopped;
 
-    private boolean useFront;
-    private int targetHeight;
+    // Written on the camera thread, read from HTTP threads (status).
+    private volatile int frameWidth;
+    private volatile int frameHeight;
+    private volatile boolean torchOn;
+    private volatile boolean torchSupported;
+    private volatile boolean zoomSupported;
+    private volatile int maxZoom;
+    private volatile int zoom;
+    private volatile boolean paused;
+    private volatile boolean useFront;
+    private volatile int targetHeight = 720;
+    private volatile int fps = 15;
+    private volatile long minFrameIntervalMs = 66;
+
     private boolean started;
+    private String cameraName = "";
+    private boolean hasBack;
+    private boolean hasFront;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -103,6 +130,12 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         String password = prefs.getString(KEY_PASSWORD, "");
         useFront = prefs.getBoolean(KEY_FRONT, false);
         targetHeight = prefs.getInt(KEY_HEIGHT, 720);
+        int savedFps = prefs.getInt(KEY_FPS, 15);
+        fps = Protocol.isValidFps(savedFps) ? savedFps : 15;
+        minFrameIntervalMs = 1000 / fps;
+        cameraName = prefs.getString(KEY_NAME, "");
+        if (cameraName == null || cameraName.trim().isEmpty()) cameraName = Build.MODEL;
+        detectCameras();
 
         server = new MjpegServer(port, password, hub, this);
         try {
@@ -113,6 +146,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         }
 
         acquireLocks();
+        startDiscovery(port, !password.isEmpty());
 
         cameraThread = new HandlerThread("camera");
         cameraThread.start();
@@ -127,6 +161,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public void onDestroy() {
         running = false;
         if (server != null) server.stop();
+        stopDiscovery();
         if (cameraHandler != null) {
             cameraHandler.post(() -> {
                 stopped = true;
@@ -149,7 +184,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     // ---------------------------------------------------------------- camera
 
     private void openCamera() {
-        if (stopped) return;
+        if (stopped || camera != null) return;
         try {
             int id = findCameraId(useFront);
             camera = Camera.open(id);
@@ -163,6 +198,12 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
                 p.setFocusMode(Camera.Parameters.FOCUS_MODE_CONTINUOUS_VIDEO);
             }
             camera.setParameters(p);
+
+            List<String> flash = p.getSupportedFlashModes();
+            torchSupported = flash != null && flash.contains(Camera.Parameters.FLASH_MODE_TORCH);
+            zoomSupported = p.isZoomSupported();
+            maxZoom = zoomSupported ? p.getMaxZoom() : 0;
+            zoom = 0;
 
             frameWidth = size.width;
             frameHeight = size.height;
@@ -196,6 +237,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     }
 
     private void releaseCamera() {
+        frameWidth = 0;
+        frameHeight = 0;
         if (camera != null) {
             try {
                 camera.setPreviewCallbackWithBuffer(null);
@@ -242,7 +285,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         if (data == null) return;
         long now = SystemClock.elapsedRealtime();
         // Only spend CPU (and battery) on encoding when someone is watching.
-        if (hub.framesWanted() && now - lastEncodeMs >= MIN_FRAME_INTERVAL_MS
+        if (!paused && hub.framesWanted() && now - lastEncodeMs >= minFrameIntervalMs
                 && data.length >= frameWidth * frameHeight * 3 / 2) {
             lastEncodeMs = now;
             try {
@@ -257,29 +300,246 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         cam.addCallbackBuffer(data);
     }
 
-    // ------------------------------------------------------------ flashlight
+    // ------------------------------------------------------------ controls
+
+    /** Runs a task on the camera thread and waits for it. Returns false on timeout. */
+    private boolean runOnCameraThread(Runnable task, long timeoutMs) {
+        Handler h = cameraHandler;
+        if (h == null) return false;
+        final boolean[] finished = new boolean[1];
+        final Object done = new Object();
+        h.post(() -> {
+            try {
+                task.run();
+            } catch (Exception e) {
+                Log.w(TAG, "Camera task failed", e);
+            }
+            synchronized (done) {
+                finished[0] = true;
+                done.notifyAll();
+            }
+        });
+        long end = SystemClock.elapsedRealtime() + timeoutMs;
+        synchronized (done) {
+            while (!finished[0]) {
+                long left = end - SystemClock.elapsedRealtime();
+                if (left <= 0) return false;
+                try {
+                    done.wait(left);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 
     @Override
     public boolean setTorch(final boolean on) {
-        if (cameraHandler == null) return false;
         final boolean[] result = new boolean[1];
-        final Object done = new Object();
-        synchronized (done) {
-            cameraHandler.post(() -> {
-                boolean ok = applyTorch(on);
-                if (ok) torchOn = on;
-                synchronized (done) {
-                    result[0] = ok;
-                    done.notifyAll();
-                }
-            });
-            try {
-                done.wait(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        runOnCameraThread(() -> {
+            boolean ok = applyTorch(on);
+            if (ok) torchOn = on;
+            result[0] = ok;
+        }, 2000);
+        return result[0];
+    }
+
+    @Override
+    public String apply(final Map<String, String> params) {
+        // A slow reopen is not an error: on timeout the viewer simply re-polls the status.
+        runOnCameraThread(() -> applyOnCameraThread(params), 8000);
+        return null;
+    }
+
+    /** Applies validated parameters in the order given by docs/PROTOCOL.md. */
+    private void applyOnCameraThread(Map<String, String> params) {
+        SharedPreferences.Editor edit = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        boolean reopen = false;
+        boolean save = false;
+
+        String cam = params.get(Protocol.P_CAMERA);
+        if (cam != null) {
+            boolean front = cam.equals(Protocol.CAMERA_FRONT);
+            if (front != useFront && (front ? hasFront : hasBack)) {
+                useFront = front;
+                edit.putBoolean(KEY_FRONT, front);
+                save = true;
+                reopen = true;
             }
         }
-        return result[0];
+        String quality = params.get(Protocol.P_QUALITY);
+        if (quality != null) {
+            int q = Integer.parseInt(quality.trim());
+            if (q != targetHeight) {
+                targetHeight = q;
+                edit.putInt(KEY_HEIGHT, q);
+                save = true;
+                reopen = true;
+            }
+        }
+        String fpsParam = params.get(Protocol.P_FPS);
+        if (fpsParam != null) {
+            int f = Integer.parseInt(fpsParam.trim());
+            fps = f;
+            minFrameIntervalMs = 1000 / f;
+            edit.putInt(KEY_FPS, f);
+            save = true;
+        }
+        if (save) edit.apply();
+
+        if (reopen && !stopped) {
+            torchOn = false;
+            releaseCamera();
+            openCamera();
+        }
+
+        String torch = params.get(Protocol.P_TORCH);
+        if (torch != null) {
+            boolean on = torch.equals("1");
+            if (applyTorch(on)) torchOn = on;
+        }
+        String zoomParam = params.get(Protocol.P_ZOOM);
+        if (zoomParam != null) applyZoom(Integer.parseInt(zoomParam.trim()));
+        String pause = params.get(Protocol.P_PAUSE);
+        if (pause != null) paused = pause.equals("1");
+    }
+
+    private void applyZoom(int value) {
+        if (camera == null || !zoomSupported) return;
+        try {
+            int z = Math.max(0, Math.min(value, maxZoom));
+            Camera.Parameters p = camera.getParameters();
+            p.setZoom(z);
+            camera.setParameters(p);
+            zoom = z;
+        } catch (Exception e) {
+            Log.w(TAG, "Zoom failed", e);
+        }
+    }
+
+    @Override
+    public JSONObject status() {
+        JSONObject o = new JSONObject();
+        try {
+            JSONArray cams = new JSONArray();
+            if (hasBack) cams.put(Protocol.CAMERA_BACK);
+            if (hasFront) cams.put(Protocol.CAMERA_FRONT);
+            o.put("protocol", Protocol.VERSION);
+            o.put("name", cameraName);
+            o.put("paused", paused);
+            o.put("camera", useFront ? Protocol.CAMERA_FRONT : Protocol.CAMERA_BACK);
+            o.put("cameras", cams);
+            o.put("quality", targetHeight);
+            o.put("width", frameWidth);
+            o.put("height", frameHeight);
+            o.put("fps", fps);
+            o.put("torch", torchOn);
+            o.put("torchSupported", torchSupported);
+            o.put("zoom", zoom);
+            o.put("maxZoom", maxZoom);
+            o.put("zoomSupported", zoomSupported);
+            o.put("viewers", hub.viewerCount());
+            int[] battery = readBattery();
+            o.put("battery", battery[0]);
+            o.put("charging", battery[1] != 0);
+            String err = lastError;
+            o.put("error", err == null ? JSONObject.NULL : err);
+        } catch (JSONException e) {
+            Log.w(TAG, "Status JSON failed", e);
+        }
+        return o;
+    }
+
+    /** Returns {percent or -1, charging 0|1}. */
+    private int[] readBattery() {
+        try {
+            Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (b == null) return new int[]{-1, 0};
+            int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+            int plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            int pct = (level < 0 || scale <= 0) ? -1 : Math.max(0, Math.min(100, level * 100 / scale));
+            return new int[]{pct, plugged != 0 ? 1 : 0};
+        } catch (Exception e) {
+            return new int[]{-1, 0};
+        }
+    }
+
+    private void detectCameras() {
+        try {
+            Camera.CameraInfo info = new Camera.CameraInfo();
+            for (int i = 0; i < Camera.getNumberOfCameras(); i++) {
+                Camera.getCameraInfo(i, info);
+                if (info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT) hasFront = true;
+                else if (info.facing == Camera.CameraInfo.CAMERA_FACING_BACK) hasBack = true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Could not list cameras", e);
+        }
+        if (!hasBack && !hasFront) hasBack = true;
+    }
+
+    // ------------------------------------------------------------- discovery
+
+    private void startDiscovery(int port, boolean passwordSet) {
+        try {
+            discovery = new DiscoveryResponder(port, passwordSet, cameraName);
+            if (!discovery.start()) {
+                Log.w(TAG, "UDP discovery port is busy; continuing without it");
+                discovery = null;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "UDP discovery failed", e);
+            discovery = null;
+        }
+        try {
+            nsdManager = (NsdManager) getSystemService(Context.NSD_SERVICE);
+            if (nsdManager == null) return;
+            NsdServiceInfo info = new NsdServiceInfo();
+            info.setServiceName(cameraName);
+            info.setServiceType(Protocol.NSD_SERVICE_TYPE);
+            info.setPort(port);
+            nsdListener = new NsdManager.RegistrationListener() {
+                @Override
+                public void onServiceRegistered(NsdServiceInfo i) {
+                    Log.i(TAG, "NSD registered as " + i.getServiceName());
+                }
+
+                @Override
+                public void onRegistrationFailed(NsdServiceInfo i, int code) {
+                    Log.w(TAG, "NSD registration failed: " + code);
+                }
+
+                @Override
+                public void onServiceUnregistered(NsdServiceInfo i) {
+                }
+
+                @Override
+                public void onUnregistrationFailed(NsdServiceInfo i, int code) {
+                }
+            };
+            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, nsdListener);
+        } catch (Exception e) {
+            Log.w(TAG, "NSD registration failed", e);
+            nsdListener = null;
+        }
+    }
+
+    private void stopDiscovery() {
+        if (discovery != null) {
+            discovery.stop();
+            discovery = null;
+        }
+        if (nsdManager != null && nsdListener != null) {
+            try {
+                nsdManager.unregisterService(nsdListener);
+            } catch (Exception e) {
+                Log.w(TAG, "NSD unregister failed", e);
+            }
+        }
+        nsdListener = null;
     }
 
     private boolean applyTorch(boolean on) {

@@ -39,6 +39,8 @@ public final class SelfTest {
         check(!Protocol.isValidFps(0), "fps 0");
         check(!Protocol.isValidFps(25), "fps 25");
 
+        MjpegStreamReaderTest.run();
+
         System.out.println("ALL PASSED");
     }
 }

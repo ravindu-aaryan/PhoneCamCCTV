@@ -2,6 +2,11 @@ package com.phonecam.cctv;
 
 import android.util.Base64;
 
+import com.phonecam.protocol.Protocol;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
@@ -10,10 +15,13 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -21,17 +29,28 @@ import java.util.Set;
  *   /              viewer page
  *   /video         live MJPEG stream
  *   /snapshot.jpg  single still image
- *   /torch?on=1|0  switch the flashlight
+ *   /torch?on=1|0  switch the flashlight (legacy, used by the browser page)
+ *   /api/status    status JSON        (docs/PROTOCOL.md section 3)
+ *   /api/control   change settings    (docs/PROTOCOL.md section 3)
  */
 public final class MjpegServer {
 
     public interface Controls {
         /** Returns false if the phone has no flashlight for the active camera. */
         boolean setTorch(boolean on);
+
+        /** Current status as described in docs/PROTOCOL.md section 3a. Safe from any thread. */
+        JSONObject status();
+
+        /**
+         * Applies already validated control parameters (keys are Protocol.P_* names) in the
+         * order of the spec. Returns an error message, or null on success.
+         */
+        String apply(Map<String, String> params);
     }
 
     private static final int MAX_CLIENTS = 12;
-    private static final String BOUNDARY = "phonecamframe";
+    private static final String BOUNDARY = Protocol.BOUNDARY;
 
     private final int port;
     private final String password;
@@ -133,21 +152,21 @@ public final class MjpegServer {
 
         if (!password.isEmpty() && !authorised(auth)) {
             sendText(out, "401 Unauthorized", "Password required",
-                    "WWW-Authenticate: Basic realm=\"PhoneCam CCTV\", charset=\"UTF-8\"\r\n");
+                    "WWW-Authenticate: Basic realm=\"" + Protocol.AUTH_REALM + "\", charset=\"UTF-8\"\r\n");
             return;
         }
 
         if (path.equals("/") || path.equals("/index.html")) {
             send(out, "200 OK", "text/html; charset=utf-8",
                     ViewerPage.HTML.getBytes(StandardCharsets.UTF_8), null, head);
-        } else if (path.equals("/video")) {
+        } else if (path.equals(Protocol.PATH_VIDEO)) {
             if (head) {
                 send(out, "200 OK", "multipart/x-mixed-replace; boundary=" + BOUNDARY,
                         new byte[0], null, true);
             } else {
                 stream(s, out);
             }
-        } else if (path.equals("/snapshot.jpg")) {
+        } else if (path.equals(Protocol.PATH_SNAPSHOT)) {
             long before = hub.currentSeq();
             hub.requestSnapshot();
             FrameHub.Frame f = hub.await(before, 3000);
@@ -161,11 +180,114 @@ public final class MjpegServer {
             boolean on = query.contains("on=1");
             boolean ok = controls != null && controls.setTorch(on);
             sendText(out, "200 OK", ok ? (on ? "on" : "off") : "unsupported", null);
+        } else if (path.equals(Protocol.PATH_STATUS)) {
+            if (controls == null) {
+                sendJson(out, "503 Service Unavailable", "{\"error\":\"not ready\"}", head);
+            } else {
+                sendJson(out, "200 OK", controls.status().toString(), head);
+            }
+        } else if (path.equals(Protocol.PATH_CONTROL)) {
+            handleControl(out, query, head);
         } else if (path.equals("/status")) {
             sendText(out, "200 OK", "viewers=" + hub.viewerCount(), null);
         } else {
             sendText(out, "404 Not Found", "Not found", null);
         }
+    }
+
+    private void handleControl(OutputStream out, String query, boolean head) throws Exception {
+        if (controls == null) {
+            sendJson(out, "503 Service Unavailable", "{\"error\":\"not ready\"}", head);
+            return;
+        }
+        Map<String, String> params = new LinkedHashMap<>();
+        String error = parseParams(query, params);
+        if (error == null) error = validate(params);
+        if (error == null) error = controls.apply(params);
+        if (error != null) {
+            sendJson(out, "400 Bad Request", errorJson(error), head);
+        } else {
+            sendJson(out, "200 OK", controls.status().toString(), head);
+        }
+    }
+
+    private static String errorJson(String message) {
+        try {
+            return new JSONObject().put("error", message).toString();
+        } catch (JSONException e) {
+            return "{\"error\":\"bad request\"}";
+        }
+    }
+
+    private static String parseParams(String query, Map<String, String> out) {
+        if (query.isEmpty()) return null;
+        for (String pair : query.split("&")) {
+            if (pair.isEmpty()) continue;
+            int eq = pair.indexOf('=');
+            try {
+                String k = URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), "UTF-8");
+                String v = eq < 0 ? "" : URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                out.put(k, v);
+            } catch (Exception e) {
+                return "Malformed query string";
+            }
+        }
+        return null;
+    }
+
+    /** Returns an error message for the first unknown parameter or invalid value, else null. */
+    static String validate(Map<String, String> params) {
+        for (Map.Entry<String, String> e : params.entrySet()) {
+            String k = e.getKey();
+            String v = e.getValue();
+            switch (k) {
+                case Protocol.P_CAMERA:
+                    if (!v.equals(Protocol.CAMERA_BACK) && !v.equals(Protocol.CAMERA_FRONT)) {
+                        return "camera must be back or front";
+                    }
+                    break;
+                case Protocol.P_QUALITY: {
+                    Integer n = parseInt(v);
+                    if (n == null || !Protocol.isValidQuality(n)) {
+                        return "quality must be 480, 720 or 1080";
+                    }
+                    break;
+                }
+                case Protocol.P_FPS: {
+                    Integer n = parseInt(v);
+                    if (n == null || !Protocol.isValidFps(n)) {
+                        return "fps must be 5, 10, 15, 20 or 30";
+                    }
+                    break;
+                }
+                case Protocol.P_TORCH:
+                case Protocol.P_PAUSE:
+                    if (!v.equals("0") && !v.equals("1")) return k + " must be 0 or 1";
+                    break;
+                case Protocol.P_ZOOM: {
+                    Integer n = parseInt(v);
+                    if (n == null || n < 0) return "zoom must be a non-negative integer";
+                    break;
+                }
+                default:
+                    return "Unknown parameter: " + k;
+            }
+        }
+        return null;
+    }
+
+    private static Integer parseInt(String v) {
+        try {
+            return Integer.valueOf(v.trim());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static void sendJson(OutputStream out, String status, String json, boolean head)
+            throws IOException {
+        send(out, status, "application/json; charset=utf-8",
+                json.getBytes(StandardCharsets.UTF_8), null, head);
     }
 
     private void stream(Socket s, OutputStream out) throws Exception {

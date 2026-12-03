@@ -4,7 +4,10 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.Context;
 import android.content.pm.PackageManager;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -16,12 +19,16 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.phonecam.protocol.Protocol;
+
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 public class MainActivity extends Activity {
 
@@ -29,6 +36,11 @@ public class MainActivity extends Activity {
     private static final int[] HEIGHTS = {480, 720, 1080};
     private static final String[] HEIGHT_LABELS = {
             "Low (480p) – smoothest on old phones", "Medium (720p)", "High (1080p)"};
+
+    private static final String[] FPS_LABELS = {
+            "5 fps", "10 fps", "15 fps", "20 fps", "30 fps"};
+    private static final String[] WIFI_PREFIXES = {"wlan", "ap", "swlan", "softap"};
+    private static final String[] MOBILE_PREFIXES = {"rmnet", "ccmni", "pdp", "v4-rmnet", "tun"};
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresher = new Runnable() {
@@ -45,6 +57,8 @@ public class MainActivity extends Activity {
     private Button toggle;
     private Spinner cameraChoice;
     private Spinner resolution;
+    private Spinner fpsChoice;
+    private EditText nameField;
     private EditText password;
     private EditText port;
 
@@ -59,11 +73,14 @@ public class MainActivity extends Activity {
         toggle = findViewById(R.id.toggle);
         cameraChoice = findViewById(R.id.camera);
         resolution = findViewById(R.id.resolution);
+        fpsChoice = findViewById(R.id.fps);
+        nameField = findViewById(R.id.name);
         password = findViewById(R.id.password);
         port = findViewById(R.id.port);
 
         cameraChoice.setAdapter(adapter(new String[]{"Back camera", "Front camera"}));
         resolution.setAdapter(adapter(HEIGHT_LABELS));
+        fpsChoice.setAdapter(adapter(FPS_LABELS));
 
         SharedPreferences prefs = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE);
         cameraChoice.setSelection(prefs.getBoolean(CameraService.KEY_FRONT, false) ? 1 : 0);
@@ -71,6 +88,12 @@ public class MainActivity extends Activity {
         for (int i = 0; i < HEIGHTS.length; i++) {
             if (HEIGHTS[i] == height) resolution.setSelection(i);
         }
+        int fps = prefs.getInt(CameraService.KEY_FPS, 15);
+        for (int i = 0; i < Protocol.FPS_VALUES.length; i++) {
+            if (Protocol.FPS_VALUES[i] == fps) fpsChoice.setSelection(i);
+        }
+        String savedName = prefs.getString(CameraService.KEY_NAME, "");
+        nameField.setText(savedName == null || savedName.isEmpty() ? Build.MODEL : savedName);
         password.setText(prefs.getString(CameraService.KEY_PASSWORD, ""));
         port.setText(String.valueOf(prefs.getInt(CameraService.KEY_PORT, 8080)));
 
@@ -155,6 +178,8 @@ public class MainActivity extends Activity {
                 .putString(CameraService.KEY_PASSWORD, password.getText().toString())
                 .putBoolean(CameraService.KEY_FRONT, cameraChoice.getSelectedItemPosition() == 1)
                 .putInt(CameraService.KEY_HEIGHT, HEIGHTS[resolution.getSelectedItemPosition()])
+                .putInt(CameraService.KEY_FPS, Protocol.FPS_VALUES[fpsChoice.getSelectedItemPosition()])
+                .putString(CameraService.KEY_NAME, nameField.getText().toString().trim())
                 .apply();
 
         CameraService.lastError = null;
@@ -174,21 +199,29 @@ public class MainActivity extends Activity {
         toggle.setText(on ? "Stop camera" : "Start camera");
         cameraChoice.setEnabled(!on);
         resolution.setEnabled(!on);
+        fpsChoice.setEnabled(!on);
+        nameField.setEnabled(!on);
         password.setEnabled(!on);
         port.setEnabled(!on);
 
         if (on) {
-            String ip = localIp();
+            List<String> ips = localIps();
             int p = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE)
                     .getInt(CameraService.KEY_PORT, 8080);
-            if (ip == null) {
+            if (ips.isEmpty()) {
                 status.setText("Camera is on, but Wi-Fi is not connected");
                 url.setText("");
                 hint.setText("Connect this phone to your Wi-Fi.");
             } else {
                 status.setText(error != null ? error : "Camera is on. Watch it at:");
-                url.setText("http://" + ip + ":" + p);
-                hint.setText("Type this address into a browser on any phone or computer "
+                StringBuilder lines = new StringBuilder();
+                for (String ip : ips) {
+                    if (lines.length() > 0) lines.append('\n');
+                    lines.append("http://").append(ip).append(':').append(p);
+                }
+                url.setText(lines.toString());
+                hint.setText("The PhoneCam Viewer app finds this camera automatically. "
+                        + "Or type an address into a browser on any phone or computer "
                         + "on the same Wi-Fi."
                         + (password.getText().length() > 0
                         ? " User name: anything. Password: the one below." : ""));
@@ -200,21 +233,47 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** The phone's address on the local network, preferring Wi-Fi. */
-    private static String localIp() {
-        String fallback = null;
+    /**
+     * Addresses other devices can use to reach this phone, Wi-Fi first. Never includes
+     * mobile-data or VPN interfaces.
+     */
+    @SuppressWarnings("deprecation")
+    private List<String> localIps() {
+        Set<String> found = new LinkedHashSet<>();
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext()
+                    .getSystemService(Context.WIFI_SERVICE);
+            WifiInfo info = wm == null ? null : wm.getConnectionInfo();
+            int ip = info == null ? 0 : info.getIpAddress();
+            if (ip != 0) found.add(ipToString(ip));
+        } catch (Exception ignored) {
+        }
         try {
             for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
                 if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName();
+                if (startsWithAny(name, MOBILE_PREFIXES) || !startsWithAny(name, WIFI_PREFIXES)) {
+                    continue;
+                }
                 for (InetAddress a : Collections.list(ni.getInetAddresses())) {
                     if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
-                        if (ni.getName().startsWith("wlan")) return a.getHostAddress();
-                        if (fallback == null) fallback = a.getHostAddress();
+                        found.add(a.getHostAddress());
                     }
                 }
             }
         } catch (Exception ignored) {
         }
-        return fallback;
+        return new ArrayList<>(found);
+    }
+
+    /** WifiInfo gives the address as a little-endian int. */
+    private static String ipToString(int ip) {
+        return (ip & 0xff) + "." + ((ip >> 8) & 0xff) + "."
+                + ((ip >> 16) & 0xff) + "." + ((ip >> 24) & 0xff);
+    }
+
+    private static boolean startsWithAny(String s, String[] prefixes) {
+        for (String p : prefixes) if (s.startsWith(p)) return true;
+        return false;
     }
 }
