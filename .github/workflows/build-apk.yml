@@ -1,4 +1,4 @@
-name: Build APK
+name: Build APKs
 
 on:
   push:
@@ -8,16 +8,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build debug APK
+      - name: Test protocol and build debug APKs
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
-      - uses: actions/upload-artifact@v4
+          ./gradlew --no-daemon :protocol:selfTest assembleDebug
+      - name: Collect APKs
+        run: |
+          mkdir -p out
+          cp camera/build/outputs/apk/debug/camera-debug.apk out/PhoneCam-Camera.apk
+          cp viewer/build/outputs/apk/debug/viewer-debug.apk out/PhoneCam-Viewer.apk
+      - uses: actions/upload-artifact@v5
         with:
-          name: PhoneCamCCTV-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: PhoneCam-APKs
+          path: out/

@@ -1,0 +1,16 @@
+plugins {
+    id 'java-library'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+}
+
+// Plain-main self test (no JUnit, no dependencies): ./gradlew :protocol:selfTest
+tasks.register('selfTest', JavaExec) {
+    group = 'verification'
+    description = 'Runs the protocol self test'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.phonecam.protocol.SelfTest'
+}

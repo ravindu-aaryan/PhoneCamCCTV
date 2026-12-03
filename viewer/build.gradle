@@ -3,11 +3,11 @@ plugins {
 }
 
 android {
-    namespace 'com.phonecam.cctv'
+    namespace 'com.phonecam.viewer'
     compileSdk 35
 
     defaultConfig {
-        applicationId 'com.phonecam.cctv'
+        applicationId 'com.phonecam.viewer'
         minSdk 21          // Android 5.0 and newer
         targetSdk 34
         versionCode 1
@@ -24,5 +24,7 @@ android {
     }
 }
 
-// No dependencies on purpose: the app uses only the Android framework,
-// so the APK stays tiny and runs well on old phones.
+
+dependencies {
+    implementation project(':protocol')
+}
