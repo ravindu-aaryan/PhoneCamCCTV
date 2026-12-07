@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
@@ -71,6 +72,7 @@ public class ViewerActivity extends Activity {
     private Button btnPause;
     private Button btnRotate;
     private Button btnSnapshot;
+    private Button btnSound;
 
     private ExecutorService exec;
     private JSONObject status;
@@ -88,6 +90,8 @@ public class ViewerActivity extends Activity {
     private int statusGen;          // bumped when a control result is applied
     private AlertDialog dialog;
     private AlertDialog authDialog;
+    private AudioPlayer audio;      // non-null only while we want sound
+    private int audioState = AudioPlayer.CONNECTING;
 
     private final Runnable pollTick = new Runnable() {
         @Override
@@ -112,6 +116,7 @@ public class ViewerActivity extends Activity {
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(R.layout.activity_viewer);
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         video = (MjpegView) findViewById(R.id.viewer_video);
         topBar = findViewById(R.id.viewer_top);
@@ -131,6 +136,7 @@ public class ViewerActivity extends Activity {
         btnPause = (Button) findViewById(R.id.viewer_btn_pause);
         btnRotate = (Button) findViewById(R.id.viewer_btn_rotate);
         btnSnapshot = (Button) findViewById(R.id.viewer_btn_snapshot);
+        btnSound = (Button) findViewById(R.id.viewer_btn_sound);
 
         nameView.setText(cam.name);
         video.setFrameRotation(prefs().getInt(rotationKey(), 0));
@@ -208,6 +214,12 @@ public class ViewerActivity extends Activity {
                 prefs().edit().putInt(rotationKey(), r).apply();
             }
         });
+        btnSound.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onSoundClicked();
+            }
+        });
         btnSnapshot.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -272,12 +284,14 @@ public class ViewerActivity extends Activity {
         main.removeCallbacks(pollTick);
         main.post(pollTick);
         updateControls();
+        updateAudio();
     }
 
     private void stopViewing() {
         viewing = false;
         session++;
         main.removeCallbacks(pollTick);
+        stopAudio();
         if (video != null) video.stop();
         if (exec != null) {
             exec.shutdownNow();
@@ -404,6 +418,7 @@ public class ViewerActivity extends Activity {
         }
         updateInfo();
         updateControls();
+        updateAudio();
     }
 
     private void updateStateText() {
@@ -442,6 +457,7 @@ public class ViewerActivity extends Activity {
         zoomBar.setEnabled(on);
         btnRotate.setEnabled(true);
         btnSnapshot.setEnabled(!snapshotBusy);
+        updateSoundButton();
         if (has) {
             btnLight.setText(status.optBoolean("torch") ? "💡\nLight on"
                     : "💡\nLight off");
@@ -562,6 +578,115 @@ public class ViewerActivity extends Activity {
                 })
                 .create();
         authDialog.show();
+    }
+
+    // ---- sound ----
+
+    private boolean soundSupported() {
+        return status != null && status.has("audio") && status.has("audioAvailable");
+    }
+
+    private boolean soundOnAtCamera() {
+        return soundSupported() && status.optBoolean("audio");
+    }
+
+    private boolean soundMicAvailable() {
+        return soundSupported() && status.optBoolean("audioAvailable");
+    }
+
+    private boolean soundMuted() {
+        return prefs().getBoolean(muteKey(), false);
+    }
+
+    private String muteKey() {
+        return "audio_muted_" + cam.key();
+    }
+
+    /** Starts or stops the player so it matches state: started, not muted, camera has sound. */
+    private void updateAudio() {
+        boolean want = viewing && !destroyed && soundOnAtCamera() && soundMicAvailable()
+                && !soundMuted();
+        if (want && audio == null) {
+            audioState = AudioPlayer.CONNECTING;
+            final AudioPlayer p = new AudioPlayer(cam.baseUrl() + Protocol.PATH_AUDIO,
+                    cam.authHeader());
+            p.setListener(new AudioPlayer.Listener() {
+                @Override
+                public void onAudioState(int state, String message) {
+                    if (audio != p || !viewing || destroyed) return;
+                    audioState = state;
+                    if (state == AudioPlayer.AUTH_FAILED) {
+                        handleAuth();
+                        return;
+                    }
+                    updateSoundButton();
+                }
+            });
+            audio = p;
+            p.start();
+        } else if (!want && audio != null) {
+            stopAudio();
+        }
+        updateSoundButton();
+    }
+
+    private void stopAudio() {
+        AudioPlayer p = audio;
+        audio = null;
+        if (p != null) {
+            p.setListener(null);
+            p.stop();
+        }
+    }
+
+    private void updateSoundButton() {
+        if (btnSound == null) return;
+        if (!soundSupported()) {
+            btnSound.setVisibility(View.GONE);
+            return;
+        }
+        btnSound.setVisibility(View.VISIBLE);
+        btnSound.setEnabled(!busy);
+        String t;
+        if (!soundMicAvailable()) {
+            t = "🎤✕\nNo mic";
+        } else if (!soundOnAtCamera()) {
+            t = "🔇\nSound off";
+        } else if (soundMuted()) {
+            t = "🔇\nMuted";
+        } else if (audioState == AudioPlayer.UNAVAILABLE) {
+            t = "🔇\nUnavailable";
+        } else {
+            t = "🔊\nSound";
+        }
+        btnSound.setText(t);
+    }
+
+    private void onSoundClicked() {
+        if (!soundSupported() || destroyed || isFinishing()) return;
+        if (!soundMicAvailable()) {
+            toast("Allow microphone access in the PhoneCam Camera app on the other phone.");
+            return;
+        }
+        if (!soundOnAtCamera()) {
+            if (busy) return;
+            if (dialog != null) dialog.dismiss();
+            dialog = new AlertDialog.Builder(this)
+                    .setMessage("Turn on sound on the camera phone?")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Turn on", new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface d, int which) {
+                            prefs().edit().putBoolean(muteKey(), false).apply();
+                            sendControl(Protocol.P_AUDIO, "1");
+                        }
+                    })
+                    .create();
+            dialog.show();
+            return;
+        }
+        prefs().edit().putBoolean(muteKey(), !soundMuted()).apply();
+        updateAudio();
     }
 
     // ---- rotation prefs ----

@@ -203,6 +203,23 @@
                 android:textSize="12sp" />
 
             <Button
+                android:id="@+id/viewer_btn_sound"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="4dp"
+                android:layout_marginRight="4dp"
+                android:background="@drawable/viewer_btn_bg"
+                android:minWidth="64dp"
+                android:minHeight="56dp"
+                android:paddingLeft="8dp"
+                android:paddingRight="8dp"
+                android:text="🔊&#10;Sound"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/viewer_btn_rotate"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

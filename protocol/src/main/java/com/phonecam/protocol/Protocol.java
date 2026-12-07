@@ -34,6 +34,15 @@ public final class Protocol {
     public static final String P_TORCH = "torch";
     public static final String P_ZOOM = "zoom";
     public static final String P_PAUSE = "pause";
+    public static final String P_AUDIO = "audio";
+
+    // Sound (see docs/PROTOCOL.md section 5)
+    public static final String PATH_AUDIO = "/audio";
+    public static final int AUDIO_SAMPLE_RATE = 16000;
+    /** Tried in order when the preferred rate is not supported by the microphone. */
+    public static final int[] AUDIO_FALLBACK_RATES = {16000, 22050, 44100, 8000};
+    /** Size of one chunk the camera publishes: 40 ms of audio at 16 kHz, 16-bit mono. */
+    public static final int AUDIO_CHUNK_MS = 40;
 
     public static final String CAMERA_BACK = "back";
     public static final String CAMERA_FRONT = "front";

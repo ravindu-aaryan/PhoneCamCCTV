@@ -14,6 +14,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -58,6 +59,7 @@ public class MainActivity extends Activity {
     private Spinner cameraChoice;
     private Spinner resolution;
     private Spinner fpsChoice;
+    private CheckBox audioBox;
     private EditText nameField;
     private EditText password;
     private EditText port;
@@ -74,6 +76,7 @@ public class MainActivity extends Activity {
         cameraChoice = findViewById(R.id.camera);
         resolution = findViewById(R.id.resolution);
         fpsChoice = findViewById(R.id.fps);
+        audioBox = findViewById(R.id.audio);
         nameField = findViewById(R.id.name);
         password = findViewById(R.id.password);
         port = findViewById(R.id.port);
@@ -92,6 +95,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < Protocol.FPS_VALUES.length; i++) {
             if (Protocol.FPS_VALUES[i] == fps) fpsChoice.setSelection(i);
         }
+        audioBox.setChecked(prefs.getBoolean(CameraService.KEY_AUDIO, true));
         String savedName = prefs.getString(CameraService.KEY_NAME, "");
         nameField.setText(savedName == null || savedName.isEmpty() ? Build.MODEL : savedName);
         password.setText(prefs.getString(CameraService.KEY_PASSWORD, ""));
@@ -133,6 +137,11 @@ public class MainActivity extends Activity {
                     != PackageManager.PERMISSION_GRANTED) {
                 needed.add(Manifest.permission.CAMERA);
             }
+            if (audioBox.isChecked()
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.RECORD_AUDIO);
+            }
             if (Build.VERSION.SDK_INT >= 33
                     && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -150,10 +159,16 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode != REQUEST_PERMISSIONS) return;
-        // The camera permission is essential; the notification one is optional.
+        // The camera permission is essential; the microphone and notification ones are optional.
         if (Build.VERSION.SDK_INT >= 23
                 && checkSelfPermission(Manifest.permission.CAMERA)
                 == PackageManager.PERMISSION_GRANTED) {
+            if (audioBox.isChecked()
+                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                Toast.makeText(this, "Sound needs the microphone permission. "
+                        + "The camera starts without sound.", Toast.LENGTH_LONG).show();
+            }
             startCamera();
         } else {
             Toast.makeText(this, "Camera permission is needed to share the camera.",
@@ -179,6 +194,7 @@ public class MainActivity extends Activity {
                 .putBoolean(CameraService.KEY_FRONT, cameraChoice.getSelectedItemPosition() == 1)
                 .putInt(CameraService.KEY_HEIGHT, HEIGHTS[resolution.getSelectedItemPosition()])
                 .putInt(CameraService.KEY_FPS, Protocol.FPS_VALUES[fpsChoice.getSelectedItemPosition()])
+                .putBoolean(CameraService.KEY_AUDIO, audioBox.isChecked())
                 .putString(CameraService.KEY_NAME, nameField.getText().toString().trim())
                 .apply();
 
@@ -200,11 +216,13 @@ public class MainActivity extends Activity {
         cameraChoice.setEnabled(!on);
         resolution.setEnabled(!on);
         fpsChoice.setEnabled(!on);
+        audioBox.setEnabled(!on);
         nameField.setEnabled(!on);
         password.setEnabled(!on);
         port.setEnabled(!on);
 
         if (on) {
+            String sound = soundLine();
             List<String> ips = localIps();
             int p = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE)
                     .getInt(CameraService.KEY_PORT, 8080);
@@ -224,13 +242,27 @@ public class MainActivity extends Activity {
                         + "Or type an address into a browser on any phone or computer "
                         + "on the same Wi-Fi."
                         + (password.getText().length() > 0
-                        ? " User name: anything. Password: the one below." : ""));
+                        ? " User name: anything. Password: the one below." : "")
+                        + "\n" + sound);
             }
         } else {
             status.setText(error != null ? error : "Camera is off");
             url.setText("");
             hint.setText("");
         }
+    }
+
+    private String soundLine() {
+        boolean wanted = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE)
+                .getBoolean(CameraService.KEY_AUDIO, true);
+        if (!wanted) return "Sound: off";
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            return "Sound: no permission";
+        }
+        int n = CameraService.audioListeners;
+        return n > 0 ? "Sound: on (" + n + (n == 1 ? " listener)" : " listeners)") : "Sound: on";
     }
 
     /**

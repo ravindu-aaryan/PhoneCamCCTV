@@ -3,6 +3,7 @@ package com.phonecam.cctv;
 import android.util.Base64;
 
 import com.phonecam.protocol.Protocol;
+import com.phonecam.protocol.WavFormat;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -32,6 +33,7 @@ import java.util.Set;
  *   /torch?on=1|0  switch the flashlight (legacy, used by the browser page)
  *   /api/status    status JSON        (docs/PROTOCOL.md section 3)
  *   /api/control   change settings    (docs/PROTOCOL.md section 3)
+ *   /audio         live sound, streaming WAV (docs/PROTOCOL.md section 5)
  */
 public final class MjpegServer {
 
@@ -47,6 +49,9 @@ public final class MjpegServer {
          * order of the spec. Returns an error message, or null on success.
          */
         String apply(Map<String, String> params);
+
+        /** True when sound is switched on and can work (permission, microphone). */
+        boolean audioReady();
     }
 
     private static final int MAX_CLIENTS = 12;
@@ -55,16 +60,19 @@ public final class MjpegServer {
     private final int port;
     private final String password;
     private final FrameHub hub;
+    private final AudioHub audioHub;
     private final Controls controls;
     private final Set<Socket> clients = Collections.synchronizedSet(new HashSet<Socket>());
 
     private volatile boolean running;
     private ServerSocket serverSocket;
 
-    public MjpegServer(int port, String password, FrameHub hub, Controls controls) {
+    public MjpegServer(int port, String password, FrameHub hub, AudioHub audioHub,
+                       Controls controls) {
         this.port = port;
         this.password = password == null ? "" : password;
         this.hub = hub;
+        this.audioHub = audioHub;
         this.controls = controls;
     }
 
@@ -176,6 +184,14 @@ public final class MjpegServer {
             } else {
                 send(out, "200 OK", "image/jpeg", f.jpeg, null, head);
             }
+        } else if (path.equals(Protocol.PATH_AUDIO)) {
+            if (controls == null || !controls.audioReady()) {
+                sendText(out, "503 Service Unavailable", "Sound is off or not available", null);
+            } else if (head) {
+                send(out, "200 OK", "audio/wav", new byte[0], null, true);
+            } else {
+                streamAudio(s, out);
+            }
         } else if (path.equals("/torch")) {
             boolean on = query.contains("on=1");
             boolean ok = controls != null && controls.setTorch(on);
@@ -262,6 +278,7 @@ public final class MjpegServer {
                 }
                 case Protocol.P_TORCH:
                 case Protocol.P_PAUSE:
+                case Protocol.P_AUDIO:
                     if (!v.equals("0") && !v.equals("1")) return k + " must be 0 or 1";
                     break;
                 case Protocol.P_ZOOM: {
@@ -317,6 +334,40 @@ public final class MjpegServer {
             }
         } finally {
             hub.viewerLeft();
+        }
+    }
+
+    private void streamAudio(Socket s, OutputStream out) throws Exception {
+        // A small send buffer makes a stalled client block us quickly, so the hub's
+        // skip-ahead rule (not the kernel) decides how much old sound is kept.
+        s.setSoTimeout(0);
+        s.setSendBufferSize(8 * 1024);
+        AudioHub.Session session = audioHub.join();
+        try {
+            int rate = audioHub.awaitSampleRate(session.generation, 3000);
+            if (rate <= 0) {
+                sendText(out, "503 Service Unavailable", "Sound is not available", null);
+                return;
+            }
+            out.write(("HTTP/1.1 200 OK\r\n"
+                    + "Content-Type: audio/wav\r\n"
+                    + "Cache-Control: no-store\r\n"
+                    + "Connection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+            out.write(WavFormat.header(rate));
+            out.flush();
+            long seq = session.seq;
+            while (running) {
+                AudioHub.Chunk c = audioHub.await(seq, session.generation, 1000);
+                if (c == null) {
+                    if (audioHub.generation() != session.generation) return;
+                    continue;
+                }
+                seq = c.seq;
+                out.write(c.pcm);
+                out.flush();
+            }
+        } finally {
+            audioHub.leave();
         }
     }
 

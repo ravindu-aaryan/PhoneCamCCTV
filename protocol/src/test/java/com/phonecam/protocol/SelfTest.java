@@ -40,6 +40,7 @@ public final class SelfTest {
         check(!Protocol.isValidFps(25), "fps 25");
 
         MjpegStreamReaderTest.run();
+        WavFormatTest.run();
 
         System.out.println("ALL PASSED");
     }

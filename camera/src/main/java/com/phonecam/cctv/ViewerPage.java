@@ -29,6 +29,7 @@ final class ViewerPage {
             + "<div id=\"bar\">\n"
             + "<button id=\"rot\">Rotate</button>\n"
             + "<button id=\"torch\">Light on</button>\n"
+            + "<button id=\"snd\">Sound off</button>\n"
             + "<a class=\"b\" id=\"snap\" href=\"/snapshot.jpg\" download=\"snapshot.jpg\">Save photo</a>\n"
             + "<button id=\"full\">Full screen</button>\n"
             + "</div>\n"
@@ -50,6 +51,14 @@ final class ViewerPage {
             + "document.getElementById('full').onclick=function(){var d=document.documentElement;"
             + "if(document.fullscreenElement){document.exitFullscreen()}"
             + "else if(d.requestFullscreen){d.requestFullscreen()}};\n"
+            + "var au=null,sb=document.getElementById('snd');\n"
+            + "function soundOff(label){if(au){au.onerror=null;au.pause();au.removeAttribute('src');au.load();au=null}"
+            + "sb.textContent=label||'Sound off'}\n"
+            + "sb.onclick=function(){if(au){soundOff();return}"
+            + "au=new Audio('/audio?t='+Date.now());"
+            + "au.onerror=function(){soundOff('No sound')};"
+            + "var p=au.play();if(p&&p.catch)p.catch(function(){if(au)soundOff('No sound')});"
+            + "sb.textContent='Sound on'};\n"
             + "applyRot();connect();\n"
             + "</script></body></html>\n";
 }

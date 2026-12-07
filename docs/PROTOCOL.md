@@ -49,6 +49,7 @@ Two mechanisms; the viewer runs both at the same time and merges results by `ip:
 | `GET /torch?on=1\|0` | Legacy, used by the browser page; keep working |
 | `GET /api/status` | Status JSON (below) |
 | `GET /api/control?...` | Change settings, returns the new status JSON |
+| `GET /audio` | Live sound, streaming WAV (section 5) |
 
 ### 3a. `/api/status` — `200`, `application/json; charset=utf-8`
 
@@ -66,6 +67,7 @@ Two mechanisms; the viewer runs both at the same time and merges results by `ip:
   "zoom": 0, "maxZoom": 30, "zoomSupported": true,
   "viewers": 1,
   "battery": 84, "charging": true,
+  "audio": true, "audioAvailable": true, "listeners": 0, "sampleRate": 16000,
   "error": null
 }
 ```
@@ -75,6 +77,11 @@ Two mechanisms; the viewer runs both at the same time and merges results by `ip:
 - `fps` is the configured maximum frame rate (one of 5, 10, 15, 20, 30).
 - `battery` 0–100, or -1 if unknown. `error` is a string when the camera
   cannot be opened, else `null`.
+- `audio`: sound is switched on in the camera app. `audioAvailable`: the
+  microphone permission is granted and the phone has a microphone (if false,
+  `audio=1` cannot work until the permission is given on the camera phone).
+  `listeners`: open `/audio` connections. `sampleRate`: the rate `/audio` uses
+  (0 when unknown). Viewers must treat all four as optional (older cameras).
 
 ### 3b. `/api/control` — query parameters, any combination, applied in this order
 
@@ -86,16 +93,38 @@ Two mechanisms; the viewer runs both at the same time and merges results by `ip:
 | `torch` | `1`, `0` | Flashlight |
 | `zoom` | integer `0..maxZoom` (clamped) | Camera zoom |
 | `pause` | `1`, `0` | When paused the camera stays open but no new frames are sent; the stream simply stalls on the last frame |
+| `audio` | `1`, `0` | Switch sound on/off at the camera (saved in preferences). Turning it off closes every `/audio` connection |
 
 - Success: `200` + status JSON *after* applying (camera reopen may still be in
   progress, then `width`/`height` may be 0 — the viewer re-polls).
 - Unknown parameter or invalid value: `400`, JSON `{"error":"<message>"}`, nothing applied.
 - Unsupported feature (torch/zoom/front camera missing): `200`, the value is just
   not changed; the viewer reads the returned status.
-- Settings that change (`camera`, `quality`, `fps`) are saved in the camera app's
+- Settings that change (`camera`, `quality`, `fps`, `audio`) are saved in the camera app's
   preferences so they survive restarts and match its own settings screen.
 
 ## 4. Viewer behaviour summary
 - Poll `/api/status` every 2 s while the viewer screen is visible.
 - The stream connection reconnects by itself with back-off 1 s, 2 s, 4 s, max 5 s.
 - `401` on any request → ask for the password, store it with that camera.
+
+## 5. Sound (`GET /audio`)
+
+- Response: `200`, `Content-Type: audio/wav`, `Cache-Control: no-store`,
+  `Connection: close`, no `Content-Length`. Body = `WavFormat.header(rate)`
+  (44 bytes, sizes 0xFFFFFFFF) followed by raw PCM forever: 16-bit signed
+  little-endian, mono, `rate` = `Protocol.AUDIO_SAMPLE_RATE` (16000) or, if the
+  microphone refuses that, the first working rate of `Protocol.AUDIO_FALLBACK_RATES`.
+- If sound is off (`audio` false) or not available: `503` with a short text body.
+  Same auth rules as every other path.
+- The camera records only while at least one `/audio` client is connected
+  (saves battery, and Android's microphone indicator is only on while someone listens).
+  Source: `MediaRecorder.AudioSource.MIC`; chunks of `AUDIO_CHUNK_MS` (40 ms).
+- Each client gets the newest audio: a client that falls behind by more than
+  0.5 s skips ahead (drops the old chunks) instead of building up delay.
+- Viewers parse the header with `WavFormat.readHeader` and play with low latency
+  (keep at most ~300 ms buffered; drop data if playback falls further behind).
+  Browsers can play `/audio` with a plain `<audio>` element after a user tap.
+- The camera phone must grant `RECORD_AUDIO`. On Android 14+ the foreground
+  service runs with type `camera|microphone` when that permission is granted,
+  and `camera` only otherwise.

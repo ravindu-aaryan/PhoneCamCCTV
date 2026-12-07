@@ -9,15 +9,20 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.YuvImage;
 import android.hardware.Camera;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
+import android.Manifest;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
@@ -52,9 +57,12 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public static final String KEY_HEIGHT = "height";
     public static final String KEY_FPS = "fps";
     public static final String KEY_NAME = "name";
+    public static final String KEY_AUDIO = "audio";
 
     public static volatile boolean running;
     public static volatile String lastError;
+    /** Number of open /audio connections, for the settings screen. */
+    public static volatile int audioListeners;
 
     private static final String TAG = "PhoneCamCCTV";
     private static final String CHANNEL = "camera";
@@ -62,6 +70,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private static final int JPEG_QUALITY = 70;
 
     private final FrameHub hub = new FrameHub();
+    private final AudioHub audioHub = new AudioHub();
+    private final Object audioLock = new Object();
+    private AudioCapture audioCapture;
+    private volatile boolean audioOn = true;
     private final ByteArrayOutputStream jpegOut = new ByteArrayOutputStream(256 * 1024);
 
     private HandlerThread cameraThread;
@@ -115,7 +127,11 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
         try {
             Notification n = buildNotification();
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                if (hasMicPermission()) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                startForeground(NOTIFICATION_ID, n, type);
+            } else if (Build.VERSION.SDK_INT >= 29) {
                 startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
             } else {
                 startForeground(NOTIFICATION_ID, n);
@@ -133,11 +149,14 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         int savedFps = prefs.getInt(KEY_FPS, 15);
         fps = Protocol.isValidFps(savedFps) ? savedFps : 15;
         minFrameIntervalMs = 1000 / fps;
+        audioOn = prefs.getBoolean(KEY_AUDIO, true);
+        audioHub.setCallback(this::onAudioWanted);
+        audioHub.setListenerObserver(n -> audioListeners = n);
         cameraName = prefs.getString(KEY_NAME, "");
         if (cameraName == null || cameraName.trim().isEmpty()) cameraName = Build.MODEL;
         detectCameras();
 
-        server = new MjpegServer(port, password, hub, this);
+        server = new MjpegServer(port, password, hub, audioHub, this);
         try {
             server.start();
         } catch (Exception e) {
@@ -160,7 +179,9 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     @Override
     public void onDestroy() {
         running = false;
+        audioListeners = 0;
         if (server != null) server.stop();
+        audioHub.shutdown();
         stopDiscovery();
         if (cameraHandler != null) {
             cameraHandler.post(() -> {
@@ -300,6 +321,151 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         cam.addCallbackBuffer(data);
     }
 
+    // ----------------------------------------------------------------- sound
+
+    private boolean hasMicPermission() {
+        return Build.VERSION.SDK_INT < 23
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean audioAvailable() {
+        try {
+            return hasMicPermission()
+                    && getPackageManager().hasSystemFeature(PackageManager.FEATURE_MICROPHONE);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean audioReady() {
+        return audioOn && audioAvailable();
+    }
+
+    /** AudioHub callback: start or stop the microphone thread. Never throws. */
+    private void onAudioWanted(boolean wanted) {
+        try {
+            if (wanted) startAudioCapture();
+            else stopAudioCapture();
+        } catch (Exception e) {
+            Log.w(TAG, "Audio control failed", e);
+        }
+    }
+
+    private void startAudioCapture() {
+        AudioCapture old;
+        AudioCapture fresh = new AudioCapture();
+        synchronized (audioLock) {
+            old = audioCapture;
+            audioCapture = fresh;
+        }
+        if (old != null) old.stopAndWait();
+        fresh.start();
+    }
+
+    private void stopAudioCapture() {
+        AudioCapture old;
+        synchronized (audioLock) {
+            old = audioCapture;
+            audioCapture = null;
+        }
+        if (old != null) old.stopAndWait();
+    }
+
+    /** Reads the microphone on its own thread and publishes 40 ms chunks to the AudioHub. */
+    private final class AudioCapture implements Runnable {
+        private volatile boolean stop;
+        private final Thread thread = new Thread(this, "audio-capture");
+
+        void start() {
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        void stopAndWait() {
+            stop = true;
+            if (Thread.currentThread() == thread) return;
+            try {
+                thread.join(1500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        @Override
+        public void run() {
+            AudioRecord rec = null;
+            boolean failed = true;
+            try {
+                if (!audioAvailable()) {
+                    Log.w(TAG, "Sound: no microphone permission");
+                    return;
+                }
+                int rate = 0;
+                int chunkBytes = 0;
+                for (int r : Protocol.AUDIO_FALLBACK_RATES) {
+                    int min = AudioRecord.getMinBufferSize(r, AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT);
+                    if (min <= 0) continue;
+                    int chunk = r * Protocol.AUDIO_CHUNK_MS / 1000 * 2;
+                    AudioRecord ar = null;
+                    try {
+                        ar = new AudioRecord(MediaRecorder.AudioSource.MIC, r,
+                                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                                Math.max(min, chunk * 4));
+                        if (ar.getState() == AudioRecord.STATE_INITIALIZED) {
+                            rec = ar;
+                            rate = r;
+                            chunkBytes = chunk;
+                            break;
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "AudioRecord " + r + " Hz failed", e);
+                    }
+                    if (ar != null) ar.release();
+                }
+                if (rec == null) {
+                    Log.w(TAG, "Sound: microphone unavailable");
+                    return;
+                }
+                rec.startRecording();
+                if (rec.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    Log.w(TAG, "Sound: microphone is busy");
+                    return;
+                }
+                audioHub.setSampleRate(rate);
+                failed = false;
+                byte[] buf = new byte[chunkBytes];
+                while (!stop) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n > 0) {
+                        audioHub.publish(n == buf.length ? buf.clone() : java.util.Arrays.copyOf(buf, n));
+                    } else if (n < 0) {
+                        Log.w(TAG, "Sound: read error " + n);
+                        failed = true;
+                        return;
+                    } else {
+                        Thread.sleep(10);
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Sound capture stopped", e);
+                failed = true;
+            } finally {
+                if (rec != null) {
+                    try {
+                        rec.stop();
+                    } catch (Exception ignored) {
+                    }
+                    rec.release();
+                }
+                // If we were not asked to stop, tell the hub so listeners are closed.
+                if (failed && !stop) audioHub.captureFailed();
+            }
+        }
+    }
+
     // ------------------------------------------------------------ controls
 
     /** Runs a task on the camera thread and waits for it. Returns false on timeout. */
@@ -387,8 +553,16 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             edit.putInt(KEY_FPS, f);
             save = true;
         }
+        String audioParam = params.get(Protocol.P_AUDIO);
+        if (audioParam != null) {
+            boolean on = audioParam.equals("1");
+            audioOn = on;
+            edit.putBoolean(KEY_AUDIO, on);
+            save = true;
+        }
         if (save) edit.apply();
 
+        if (audioParam != null && !audioOn) audioHub.forceStop();
         if (reopen && !stopped) {
             torchOn = false;
             releaseCamera();
@@ -441,6 +615,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             o.put("maxZoom", maxZoom);
             o.put("zoomSupported", zoomSupported);
             o.put("viewers", hub.viewerCount());
+            o.put("audio", audioOn);
+            o.put("audioAvailable", audioAvailable());
+            o.put("listeners", audioHub.listenerCount());
+            o.put("sampleRate", audioHub.sampleRate());
             int[] battery = readBattery();
             o.put("battery", battery[0]);
             o.put("charging", battery[1] != 0);
