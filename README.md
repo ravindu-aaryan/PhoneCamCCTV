@@ -69,6 +69,8 @@ Tap the video to hide or show the controls. The controls are:
 - Pause and resume
 - Rotate the picture
 - Zoom slider (only if the phone supports zoom)
+- **Sound**: listen live, or mute. If sound is off at the camera, tap it to switch
+  the camera's microphone on. Use the phone's volume keys to change the volume.
 - **Snapshot**: saves a photo to the gallery in **Pictures/PhoneCam**
 
 The screen also shows whether the video is live or still connecting, the
@@ -79,7 +81,7 @@ how many viewers are connected.
 
 Any phone, tablet or computer on the same Wi-Fi can still watch in a web
 browser. Open the camera's address (for example `http://192.168.1.23:8080`)
-and enter the password if you set one.
+and enter the password if you set one. Tap **Sound on** to listen.
 
 ## Troubleshooting
 
@@ -108,7 +110,10 @@ If the viewer finds nothing, or the browser says the site can't be reached:
 
 ## Good to know
 
-- **Video only.** There is no sound, and nothing is recorded on the phone.
+- **Sound** needs the microphone permission on the old phone. The camera app asks
+  for it when you press Start; if you said no, allow it in Android's app settings.
+  The microphone only runs while someone is listening.
+- **Nothing is recorded.** You watch and listen live; only snapshots are saved.
 - **Keep it on your home Wi-Fi.** The connection is not encrypted. The
   password is the only protection. Do not open the port to the internet.
 - **After a restart,** open PhoneCam Camera and press **Start camera** again.
