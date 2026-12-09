@@ -36,6 +36,40 @@ public final class Protocol {
     public static final String P_PAUSE = "pause";
     public static final String P_AUDIO = "audio";
 
+    // Orientation (docs/REMOTE.md section 8)
+    public static final String P_ORIENTATION = "orientation";
+    public static final String ORIENTATION_AUTO = "auto";
+
+    // Remote access (docs/REMOTE.md)
+    public static final String PATH_REMOTE = "/api/remote";
+    public static final int REMOTE_VERSION = 1;
+    public static final String PAIRING_PREFIX = "PHONECAM1-";
+    public static final int TOKEN_HEX_LENGTH = 32;
+    public static final int SID_HEX_LENGTH = 16;
+    public static final long PRESENCE_INTERVAL_MS = 60_000;
+    public static final long PRESENCE_ONLINE_MS = 180_000;
+    public static final int MAX_REMOTE_SESSIONS = 3;
+    public static final long ICE_GATHER_TIMEOUT_MS = 6_000;
+    public static final long VIEWER_CONNECT_TIMEOUT_MS = 30_000;
+    public static final long CAMERA_SESSION_SETUP_TIMEOUT_MS = 60_000;
+    public static final String DATA_CHANNEL_LABEL = "ctl";
+    public static final int SNAPSHOT_CHUNK_BYTES = 16 * 1024;
+    public static final int DATA_SAVER_KBPS = 400;
+    public static final int FULL_QUALITY_KBPS = 1500;
+    public static final String STUN_URL = "stun:stun.cloudflare.com:3478";
+    public static final String TURN_CREDENTIALS_URL =
+            "https://rtc.live.cloudflare.com/v1/turn/keys/%s/credentials/generate-ice-servers";
+    public static final int TURN_TTL_SECONDS = 86400;
+
+    /** Firebase paths relative to the database root, for a pairing token. */
+    public static String remoteRoot(String token) {
+        return "/p/" + token;
+    }
+
+    public static boolean isValidToken(String t) {
+        return t != null && t.matches("[0-9a-f]{" + TOKEN_HEX_LENGTH + "}");
+    }
+
     // Sound (see docs/PROTOCOL.md section 5)
     public static final String PATH_AUDIO = "/audio";
     public static final int AUDIO_SAMPLE_RATE = 16000;

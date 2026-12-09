@@ -10,8 +10,12 @@ android {
         applicationId 'com.phonecam.cctv'
         minSdk 21          // Android 5.0 and newer
         targetSdk 34
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '2.0'
+        ndk {
+            // Real phones are ARM; leaving out x86 keeps the APK much smaller.
+            abiFilters 'armeabi-v7a', 'arm64-v8a'
+        }
     }
 
     compileOptions {
@@ -28,4 +32,6 @@ android {
 // so the APK stays tiny and runs well on old phones.
 dependencies {
     implementation project(':protocol')
+    // WebRTC for outside access (docs/REMOTE.md)
+    implementation 'io.getstream:stream-webrtc-android:1.3.10'
 }
