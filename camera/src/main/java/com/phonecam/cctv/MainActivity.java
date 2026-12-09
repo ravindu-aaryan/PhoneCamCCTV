@@ -59,6 +59,10 @@ public class MainActivity extends Activity {
     private Spinner cameraChoice;
     private Spinner resolution;
     private Spinner fpsChoice;
+    private Spinner orientationChoice;
+    private static final String[] ORIENTATION_LABELS = {
+            "Auto (recommended)", "Upright", "Rotate 90\u00b0", "Upside down", "Rotate 270\u00b0"};
+    private static final String[] ORIENTATION_VALUES = {"auto", "0", "90", "180", "270"};
     private CheckBox audioBox;
     private EditText nameField;
     private EditText password;
@@ -76,6 +80,7 @@ public class MainActivity extends Activity {
         cameraChoice = findViewById(R.id.camera);
         resolution = findViewById(R.id.resolution);
         fpsChoice = findViewById(R.id.fps);
+        orientationChoice = findViewById(R.id.orientation);
         audioBox = findViewById(R.id.audio);
         nameField = findViewById(R.id.name);
         password = findViewById(R.id.password);
@@ -84,6 +89,7 @@ public class MainActivity extends Activity {
         cameraChoice.setAdapter(adapter(new String[]{"Back camera", "Front camera"}));
         resolution.setAdapter(adapter(HEIGHT_LABELS));
         fpsChoice.setAdapter(adapter(FPS_LABELS));
+        orientationChoice.setAdapter(adapter(ORIENTATION_LABELS));
 
         SharedPreferences prefs = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE);
         cameraChoice.setSelection(prefs.getBoolean(CameraService.KEY_FRONT, false) ? 1 : 0);
@@ -94,6 +100,10 @@ public class MainActivity extends Activity {
         int fps = prefs.getInt(CameraService.KEY_FPS, 15);
         for (int i = 0; i < Protocol.FPS_VALUES.length; i++) {
             if (Protocol.FPS_VALUES[i] == fps) fpsChoice.setSelection(i);
+        }
+        String savedOrientation = prefs.getString(CameraService.KEY_ORIENTATION, "auto");
+        for (int i = 0; i < ORIENTATION_VALUES.length; i++) {
+            if (ORIENTATION_VALUES[i].equals(savedOrientation)) orientationChoice.setSelection(i);
         }
         audioBox.setChecked(prefs.getBoolean(CameraService.KEY_AUDIO, true));
         String savedName = prefs.getString(CameraService.KEY_NAME, "");
@@ -194,6 +204,8 @@ public class MainActivity extends Activity {
                 .putBoolean(CameraService.KEY_FRONT, cameraChoice.getSelectedItemPosition() == 1)
                 .putInt(CameraService.KEY_HEIGHT, HEIGHTS[resolution.getSelectedItemPosition()])
                 .putInt(CameraService.KEY_FPS, Protocol.FPS_VALUES[fpsChoice.getSelectedItemPosition()])
+                .putString(CameraService.KEY_ORIENTATION,
+                        ORIENTATION_VALUES[orientationChoice.getSelectedItemPosition()])
                 .putBoolean(CameraService.KEY_AUDIO, audioBox.isChecked())
                 .putString(CameraService.KEY_NAME, nameField.getText().toString().trim())
                 .apply();
@@ -216,6 +228,7 @@ public class MainActivity extends Activity {
         cameraChoice.setEnabled(!on);
         resolution.setEnabled(!on);
         fpsChoice.setEnabled(!on);
+        orientationChoice.setEnabled(!on);
         audioBox.setEnabled(!on);
         nameField.setEnabled(!on);
         password.setEnabled(!on);

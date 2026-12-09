@@ -281,6 +281,12 @@ public final class MjpegServer {
                 case Protocol.P_AUDIO:
                     if (!v.equals("0") && !v.equals("1")) return k + " must be 0 or 1";
                     break;
+                case Protocol.P_ORIENTATION:
+                    if (!v.equals(Protocol.ORIENTATION_AUTO) && !v.equals("0") && !v.equals("90")
+                            && !v.equals("180") && !v.equals("270")) {
+                        return "orientation must be auto, 0, 90, 180 or 270";
+                    }
+                    break;
                 case Protocol.P_ZOOM: {
                     Integer n = parseInt(v);
                     if (n == null || n < 0) return "zoom must be a non-negative integer";

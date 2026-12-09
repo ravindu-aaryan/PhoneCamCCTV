@@ -16,6 +16,7 @@ import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.YuvImage;
 import android.hardware.Camera;
+import android.view.OrientationEventListener;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -58,6 +59,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public static final String KEY_FPS = "fps";
     public static final String KEY_NAME = "name";
     public static final String KEY_AUDIO = "audio";
+    public static final String KEY_ORIENTATION = "orientation";
 
     public static volatile boolean running;
     public static volatile String lastError;
@@ -104,6 +106,12 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private volatile int targetHeight = 720;
     private volatile int fps = 15;
     private volatile long minFrameIntervalMs = 66;
+
+    private volatile String orientationMode = Protocol.ORIENTATION_AUTO;
+    private volatile int deviceRotation;
+    private volatile int sensorOrientation;
+    private volatile boolean openFront;
+    private OrientationEventListener orientationListener;
 
     private boolean started;
     private String cameraName = "";
@@ -154,7 +162,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         audioHub.setListenerObserver(n -> audioListeners = n);
         cameraName = prefs.getString(KEY_NAME, "");
         if (cameraName == null || cameraName.trim().isEmpty()) cameraName = Build.MODEL;
+        String om = prefs.getString(KEY_ORIENTATION, Protocol.ORIENTATION_AUTO);
+        orientationMode = isValidOrientation(om) ? om : Protocol.ORIENTATION_AUTO;
         detectCameras();
+        startOrientation();
 
         server = new MjpegServer(port, password, hub, audioHub, this);
         try {
@@ -180,6 +191,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public void onDestroy() {
         running = false;
         audioListeners = 0;
+        if (orientationListener != null) {
+            orientationListener.disable();
+            orientationListener = null;
+        }
         if (server != null) server.stop();
         audioHub.shutdown();
         stopDiscovery();
@@ -209,6 +224,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         try {
             int id = findCameraId(useFront);
             camera = Camera.open(id);
+            Camera.CameraInfo ci = new Camera.CameraInfo();
+            Camera.getCameraInfo(id, ci);
+            sensorOrientation = ci.orientation;
+            openFront = ci.facing == Camera.CameraInfo.CAMERA_FACING_FRONT;
             Camera.Parameters p = camera.getParameters();
 
             Camera.Size size = chooseSize(p.getSupportedPreviewSizes(), targetHeight);
@@ -249,6 +268,63 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             Log.e(TAG, "Could not open camera", e);
             lastError = "Camera is busy or unavailable. Retrying…";
             restartCameraSoon();
+        }
+    }
+
+    // ------------------------------------------------------------ orientation
+
+    static boolean isValidOrientation(String v) {
+        return Protocol.ORIENTATION_AUTO.equals(v) || "0".equals(v) || "90".equals(v)
+                || "180".equals(v) || "270".equals(v);
+    }
+
+    /**
+     * Rounds a physical rotation reading (degrees) to 0/90/180/270. The result only changes
+     * from current when the reading is within 30 degrees of another quadrant centre.
+     * ORIENTATION_UNKNOWN (-1) or any negative reading keeps current.
+     */
+    static int roundWithHysteresis(int current, int reading) {
+        if (reading < 0) return current;
+        int r = reading % 360;
+        int q = ((r + 45) / 90 % 4) * 90;
+        if (q == current) return current;
+        int d = Math.abs(r - q);
+        if (d > 180) d = 360 - d;
+        return d <= 30 ? q : current;
+    }
+
+    /** Clockwise degrees to rotate a frame for upright display (REMOTE.md section 8). */
+    static int computeFrameRotation(String mode, int sensor, boolean front, int device) {
+        if (mode != null && !Protocol.ORIENTATION_AUTO.equals(mode)) {
+            try {
+                return ((Integer.parseInt(mode) % 360) + 360) % 360;
+            } catch (NumberFormatException e) {
+                // fall through to auto
+            }
+        }
+        return front ? (sensor - device + 360) % 360 : (sensor + device) % 360;
+    }
+
+    /** Current clockwise rotation viewers must apply to frames. */
+    public int frameRotation() {
+        return computeFrameRotation(orientationMode, sensorOrientation, openFront, deviceRotation);
+    }
+
+    private void startOrientation() {
+        try {
+            orientationListener = new OrientationEventListener(this) {
+                @Override
+                public void onOrientationChanged(int degrees) {
+                    deviceRotation = roundWithHysteresis(deviceRotation, degrees);
+                }
+            };
+            if (orientationListener.canDetectOrientation()) {
+                orientationListener.enable();
+            } else {
+                deviceRotation = 0;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Orientation sensing unavailable", e);
         }
     }
 
@@ -560,6 +636,12 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             edit.putBoolean(KEY_AUDIO, on);
             save = true;
         }
+        String orient = params.get(Protocol.P_ORIENTATION);
+        if (orient != null) {
+            orientationMode = orient.trim();
+            edit.putString(KEY_ORIENTATION, orientationMode);
+            save = true;
+        }
         if (save) edit.apply();
 
         if (audioParam != null && !audioOn) audioHub.forceStop();
@@ -615,6 +697,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             o.put("maxZoom", maxZoom);
             o.put("zoomSupported", zoomSupported);
             o.put("viewers", hub.viewerCount());
+            o.put("rotation", frameRotation());
+            o.put("orientation", orientationMode);
             o.put("audio", audioOn);
             o.put("audioAvailable", audioAvailable());
             o.put("listeners", audioHub.listenerCount());

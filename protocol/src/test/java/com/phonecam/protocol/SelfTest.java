@@ -41,6 +41,8 @@ public final class SelfTest {
 
         MjpegStreamReaderTest.run();
         WavFormatTest.run();
+        RemotePairingTest.run();
+        FirebaseRestTest.run();
 
         System.out.println("ALL PASSED");
     }

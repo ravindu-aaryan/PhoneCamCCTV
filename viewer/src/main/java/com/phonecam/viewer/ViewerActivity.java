@@ -9,6 +9,10 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
 import android.media.AudioManager;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -32,6 +36,7 @@ import com.phonecam.protocol.Protocol;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -50,6 +55,7 @@ public class ViewerActivity extends Activity {
     private static final long POLL_MS = 2000;
     private static final int REQ_STORAGE = 77;
     private static final String PREFS = "viewer";
+    private static final String KEY_SCALE = "scale_mode"; // absent = automatic
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -73,6 +79,9 @@ public class ViewerActivity extends Activity {
     private Button btnRotate;
     private Button btnSnapshot;
     private Button btnSound;
+    private Button btnFill;
+    private Button btnOrient;
+    private int manualRot;          // user's Rotate offset, quarter turns
 
     private ExecutorService exec;
     private JSONObject status;
@@ -137,9 +146,13 @@ public class ViewerActivity extends Activity {
         btnRotate = (Button) findViewById(R.id.viewer_btn_rotate);
         btnSnapshot = (Button) findViewById(R.id.viewer_btn_snapshot);
         btnSound = (Button) findViewById(R.id.viewer_btn_sound);
+        btnFill = (Button) findViewById(R.id.viewer_btn_fill);
+        btnOrient = (Button) findViewById(R.id.viewer_btn_orient);
 
         nameView.setText(cam.name);
-        video.setFrameRotation(prefs().getInt(rotationKey(), 0));
+        manualRot = ((prefs().getInt(rotationKey(), 0) % 4) + 4) % 4;
+        applyRotation();
+        applyScale();
         video.setListener(new MjpegView.Listener() {
             @Override
             public void onStateChanged(int state, String message) {
@@ -209,9 +222,23 @@ public class ViewerActivity extends Activity {
         btnRotate.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                int r = (video.getFrameRotation() + 1) % 4;
-                video.setFrameRotation(r);
-                prefs().edit().putInt(rotationKey(), r).apply();
+                manualRot = (manualRot + 1) % 4;
+                prefs().edit().putInt(rotationKey(), manualRot).apply();
+                applyRotation();
+            }
+        });
+        btnFill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                prefs().edit().putInt(KEY_SCALE, fillActive() ? MjpegView.SCALE_FIT
+                        : MjpegView.SCALE_FILL).apply();
+                applyScale();
+            }
+        });
+        btnOrient.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showOrientation();
             }
         });
         btnSound.setOnClickListener(new View.OnClickListener() {
@@ -247,6 +274,41 @@ public class ViewerActivity extends Activity {
         updateStateText();
         updateInfo();
         updateControls();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyScale();
+    }
+
+    private boolean isPortrait() {
+        return getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_PORTRAIT;
+    }
+
+    /** Explicit pref wins; otherwise Fill in portrait, Fit in landscape. */
+    private boolean fillActive() {
+        int pref = prefs().getInt(KEY_SCALE, -1);
+        if (pref == MjpegView.SCALE_FILL) return true;
+        if (pref == MjpegView.SCALE_FIT) return false;
+        return isPortrait();
+    }
+
+    private void applyScale() {
+        boolean fill = fillActive();
+        video.setScaleMode(fill ? MjpegView.SCALE_FILL : MjpegView.SCALE_FIT);
+        if (btnFill != null) btnFill.setText(fill ? "⊡\nFit" : "⤢\nFill");
+    }
+
+    /** Quarter turns from the camera's reported rotation (0 if absent) plus manual offset. */
+    private int displayedRotation() {
+        return MjpegView.combineRotation(status == null ? 0 : status.optInt("rotation", 0),
+                manualRot);
+    }
+
+    private void applyRotation() {
+        video.setFrameRotation(displayedRotation());
     }
 
     @Override
@@ -399,6 +461,7 @@ public class ViewerActivity extends Activity {
 
     private void applyStatus(JSONObject st) {
         status = st;
+        applyRotation();
         String n = st.optString("name", "");
         if (n.length() > 0) nameView.setText(n);
         if (st.isNull("error")) {
@@ -456,6 +519,8 @@ public class ViewerActivity extends Activity {
         btnPause.setEnabled(on);
         zoomBar.setEnabled(on);
         btnRotate.setEnabled(true);
+        btnOrient.setVisibility(has && status.has("orientation") ? View.VISIBLE : View.GONE);
+        btnOrient.setEnabled(on);
         btnSnapshot.setEnabled(!snapshotBusy);
         updateSoundButton();
         if (has) {
@@ -537,6 +602,31 @@ public class ViewerActivity extends Activity {
                     public void onClick(DialogInterface d, int which) {
                         d.dismiss();
                         sendControl(param, String.valueOf(values[which]));
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dialog.show();
+    }
+
+    private static final String[] ORIENT_VALUES = {"auto", "0", "90", "180", "270"};
+    private static final CharSequence[] ORIENT_LABELS = {"Auto", "Upright", "90°", "180°", "270°"};
+
+    private void showOrientation() {
+        if (busy || destroyed || isFinishing() || status == null) return;
+        String cur = status.optString("orientation", "auto");
+        int checked = 0;
+        for (int i = 0; i < ORIENT_VALUES.length; i++) {
+            if (ORIENT_VALUES[i].equals(cur)) checked = i;
+        }
+        if (dialog != null) dialog.dismiss();
+        dialog = new AlertDialog.Builder(this)
+                .setTitle("Camera picture orientation")
+                .setSingleChoiceItems(ORIENT_LABELS, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        d.dismiss();
+                        sendControl(Protocol.P_ORIENTATION, ORIENT_VALUES[which]);
                     }
                 })
                 .setNegativeButton("Cancel", null)
@@ -735,6 +825,7 @@ public class ViewerActivity extends Activity {
         updateControls();
         final Context app = getApplicationContext();
         final byte[] fallback = video.getLatestJpeg();
+        final int turns = displayedRotation();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -752,7 +843,7 @@ public class ViewerActivity extends Activity {
                 if (jpeg == null || jpeg.length == 0) {
                     err = auth ? null : "No picture available yet";
                 } else {
-                    err = saveJpeg(app, jpeg, snapshotFileName(new Date()));
+                    err = saveJpeg(app, rotateJpeg(jpeg, turns), snapshotFileName(new Date()));
                 }
                 final boolean fauth = auth && (jpeg == null || jpeg.length == 0);
                 final String ferr = err;
@@ -773,6 +864,29 @@ public class ViewerActivity extends Activity {
                 });
             }
         }, "phonecam-snapshot").start();
+    }
+
+    /** Upright copy of a JPEG; the original bytes when no rotation is needed or on failure. */
+    static byte[] rotateJpeg(byte[] jpeg, int quarterTurns) {
+        int q = ((quarterTurns % 4) + 4) % 4;
+        if (q == 0) return jpeg;
+        Bitmap src = null;
+        Bitmap rot = null;
+        try {
+            src = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+            if (src == null) return jpeg;
+            Matrix m = new Matrix();
+            m.postRotate(90f * q);
+            rot = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), m, true);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(jpeg.length);
+            if (!rot.compress(Bitmap.CompressFormat.JPEG, 92, out)) return jpeg;
+            return out.toByteArray();
+        } catch (RuntimeException | OutOfMemoryError e) {
+            return jpeg;
+        } finally {
+            if (rot != null && rot != src) rot.recycle();
+            if (src != null) src.recycle();
+        }
     }
 
     static String snapshotFileName(Date when) {

@@ -236,6 +236,39 @@
                 android:textSize="12sp" />
 
             <Button
+                android:id="@+id/viewer_btn_fill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="4dp"
+                android:layout_marginRight="4dp"
+                android:background="@drawable/viewer_btn_bg"
+                android:minWidth="64dp"
+                android:minHeight="56dp"
+                android:paddingLeft="8dp"
+                android:paddingRight="8dp"
+                android:text="⤢&#10;Fill"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/viewer_btn_orient"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginLeft="4dp"
+                android:layout_marginRight="4dp"
+                android:background="@drawable/viewer_btn_bg"
+                android:minWidth="64dp"
+                android:minHeight="56dp"
+                android:paddingLeft="8dp"
+                android:paddingRight="8dp"
+                android:text="🧭&#10;Picture"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/viewer_btn_snapshot"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

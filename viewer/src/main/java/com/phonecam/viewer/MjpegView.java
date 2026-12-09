@@ -35,6 +35,9 @@ public class MjpegView extends View {
         void onFps(float fps);
     }
 
+    public static final int SCALE_FIT = 0;
+    public static final int SCALE_FILL = 1;
+
     private static final long[] BACKOFF_MS = {1000, 2000, 4000, 5000};
 
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -47,6 +50,7 @@ public class MjpegView extends View {
     private boolean wantRunning;      // main thread only
     private Worker worker;            // main thread only
     private volatile int rotation;    // quarter turns 0..3
+    private volatile int scaleMode = SCALE_FIT;
     private Bitmap bitmap;            // guarded by bitmapLock
     private volatile byte[] latestJpeg;
 
@@ -85,6 +89,40 @@ public class MjpegView extends View {
     public void setFrameRotation(int quarterTurns) {
         rotation = ((quarterTurns % 4) + 4) % 4;
         postInvalidate();
+    }
+
+    public void setScaleMode(int mode) {
+        scaleMode = mode == SCALE_FILL ? SCALE_FILL : SCALE_FIT;
+        postInvalidate();
+    }
+
+    public int getScaleMode() {
+        return scaleMode;
+    }
+
+    /**
+     * Where the rotated frame lands in a view of vw x vh: {left, top, right, bottom}.
+     * FIT letterboxes inside the view; FILL covers it fully (edges cropped, centred).
+     * The frame's aspect is taken after rotation (odd quarter turns swap width/height).
+     */
+    static float[] destRect(int bw, int bh, int quarterTurns, int vw, int vh, int mode) {
+        boolean odd = (quarterTurns & 1) == 1;
+        float rw = odd ? bh : bw;
+        float rh = odd ? bw : bh;
+        float sx = vw / rw;
+        float sy = vh / rh;
+        float scale = mode == SCALE_FILL ? Math.max(sx, sy) : Math.min(sx, sy);
+        float w = rw * scale;
+        float h = rh * scale;
+        float l = (vw - w) / 2f;
+        float t = (vh - h) / 2f;
+        return new float[]{l, t, l + w, t + h};
+    }
+
+    /** Displayed quarter turns = camera-reported rotation (degrees) plus manual offset. */
+    static int combineRotation(int statusDegrees, int manualQuarterTurns) {
+        int q = (((statusDegrees / 90) % 4) + 4) % 4;
+        return (((q + manualQuarterTurns) % 4) + 4) % 4;
     }
 
     public int getFrameRotation() {
@@ -149,7 +187,8 @@ public class MjpegView extends View {
             float vw = getWidth();
             float vh = getHeight();
             if (vw <= 0 || vh <= 0 || rw <= 0 || rh <= 0) return;
-            float scale = Math.min(vw / rw, vh / rh);
+            float scale = scaleMode == SCALE_FILL ? Math.max(vw / rw, vh / rh)
+                    : Math.min(vw / rw, vh / rh);
             canvas.save();
             canvas.translate(vw / 2f, vh / 2f);
             canvas.rotate(90f * q);
