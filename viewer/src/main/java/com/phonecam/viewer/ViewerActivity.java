@@ -536,7 +536,9 @@ public class ViewerActivity extends Activity {
             @Override
             public void onSnapshot(byte[] jpeg, int rotationDegrees) {
                 if (destroyed) return;
-                int turns = (RemoteChannel.quarterTurns(rotationDegrees) + manualRot) % 4;
+                // Remote video is rotated by WebRTC and the manual Rotate button is hidden in
+                // remote mode, so only the camera's rotation applies (matches what is on screen).
+                int turns = RemoteChannel.quarterTurns(rotationDegrees) % 4;
                 saveSnapshotAsync(jpeg, turns);
             }
 

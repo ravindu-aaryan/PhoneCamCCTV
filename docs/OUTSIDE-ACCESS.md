@@ -70,7 +70,8 @@ You only do Parts A to C once.
 
 ## Part C: Turn on outside access in the camera app
 
-1. Stop the camera if it is running.
+1. Stop the camera if it is running. Make sure a **password** is set: outside
+   access will not start without one.
 2. Scroll to the **Outside access** section.
 3. Turn on **Watch from outside home**.
 4. Paste the Firebase database address from Part A, step 7.
@@ -126,8 +127,8 @@ You only do Parts A to C once.
 
 ## Keeping it safe
 
-- Keep the **camera password** set. It is needed even when you pair with a
-  pairing code.
+- The **camera password** is required for outside access. It is needed even
+  when someone has your pairing code.
 - Do not share the **pairing code** or the **Cloudflare API token**. The
   pairing code contains the key that reaches your camera.
 - To cut off every paired viewer, tap **Reset pairing** in the camera app. Then

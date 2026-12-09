@@ -226,6 +226,13 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Port must be between 1024 and 65535.", Toast.LENGTH_LONG).show();
             return;
         }
+        if (remoteSwitch.isChecked() && password.getText().toString().isEmpty()) {
+            // Outside access must never be open to anyone who learns the pairing code.
+            Toast.makeText(this, "Set a password before turning on outside access.",
+                    Toast.LENGTH_LONG).show();
+            password.requestFocus();
+            return;
+        }
 
         getSharedPreferences(CameraService.PREFS, MODE_PRIVATE).edit()
                 .putInt(CameraService.KEY_PORT, portNumber)
