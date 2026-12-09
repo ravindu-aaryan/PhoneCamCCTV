@@ -18,6 +18,9 @@ public class CameraInfo {
     /** Null when no password is known. */
     public String password;
     public boolean authRequired;
+    /** Remote (outside access) pairing, docs/REMOTE.md section 2. Empty/null when not paired. */
+    public String remoteDb;
+    public String remoteToken;
 
     public CameraInfo(String name, String host, int port) {
         this.name = name;
@@ -29,10 +32,59 @@ public class CameraInfo {
         CameraInfo c = new CameraInfo(name, host, port);
         c.password = password;
         c.authRequired = authRequired;
+        c.remoteDb = remoteDb;
+        c.remoteToken = remoteToken;
         return c;
     }
 
+    public boolean hasRemote() {
+        return remoteDb != null && remoteDb.length() > 0
+                && remoteToken != null && remoteToken.length() > 0;
+    }
+
+    /** True when the camera has a LAN address (false for cameras added by pairing code only). */
+    public boolean hasLan() {
+        return host != null && host.length() > 0;
+    }
+
+    /** Camera that is only known through a pairing code (no LAN address). */
+    public static CameraInfo remoteOnly(String name, String db, String token) {
+        CameraInfo c = new CameraInfo(name, "", 0);
+        c.remoteDb = db;
+        c.remoteToken = token;
+        return c;
+    }
+
+    /**
+     * Applies a {@code /api/remote} reply. Returns true when the stored pairing changed.
+     * {@code {"enabled":false}} clears the pairing; an invalid reply changes nothing.
+     */
+    public boolean applyRemoteJson(JSONObject o) {
+        if (o == null) return false;
+        String db = null;
+        String token = null;
+        if (o.optBoolean("enabled", false)) {
+            db = o.optString("db", "");
+            token = o.optString("token", "");
+            if (!db.startsWith("https://") || !com.phonecam.protocol.Protocol.isValidToken(token)) {
+                return false;
+            }
+        } else if (!o.has("enabled")) {
+            return false;
+        }
+        boolean same = eq(db, remoteDb) && eq(token, remoteToken);
+        remoteDb = db;
+        remoteToken = token;
+        return !same;
+    }
+
+    private static boolean eq(String a, String b) {
+        if (a == null || a.length() == 0) return b == null || b.length() == 0;
+        return a.equals(b);
+    }
+
     public String key() {
+        if (!hasLan() && hasRemote()) return "remote:" + remoteToken;
         return host + ":" + port;
     }
 
@@ -59,6 +111,8 @@ public class CameraInfo {
             o.put("port", port);
             if (password != null) o.put("password", password);
             o.put("authRequired", authRequired);
+            if (remoteDb != null) o.put("remoteDb", remoteDb);
+            if (remoteToken != null) o.put("remoteToken", remoteToken);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -70,6 +124,8 @@ public class CameraInfo {
                 o.optInt("port", 8080));
         c.password = o.isNull("password") ? null : o.optString("password", null);
         c.authRequired = o.optBoolean("authRequired", false);
+        c.remoteDb = o.isNull("remoteDb") ? null : o.optString("remoteDb", null);
+        c.remoteToken = o.isNull("remoteToken") ? null : o.optString("remoteToken", null);
         return c;
     }
 }

@@ -76,6 +76,9 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private final Object audioLock = new Object();
     private AudioCapture audioCapture;
     private volatile boolean audioOn = true;
+    private volatile String servicePassword = "";
+    private volatile RemoteAccess remote;
+    private long lastRemoteFrameMs;
     private final ByteArrayOutputStream jpegOut = new ByteArrayOutputStream(256 * 1024);
 
     private HandlerThread cameraThread;
@@ -152,6 +155,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         int port = prefs.getInt(KEY_PORT, 8080);
         String password = prefs.getString(KEY_PASSWORD, "");
+        servicePassword = password == null ? "" : password;
         useFront = prefs.getBoolean(KEY_FRONT, false);
         targetHeight = prefs.getInt(KEY_HEIGHT, 720);
         int savedFps = prefs.getInt(KEY_FPS, 15);
@@ -183,6 +187,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         cameraHandler = new Handler(cameraThread.getLooper());
         cameraHandler.post(this::openCamera);
 
+        startRemote(prefs);
         running = true;
         return START_NOT_STICKY;
     }
@@ -195,6 +200,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             orientationListener.disable();
             orientationListener = null;
         }
+        RemoteAccess r = remote;
+        remote = null;
+        if (r != null) r.stop();
+        RemoteAccess.resetUi();
         if (server != null) server.stop();
         audioHub.shutdown();
         stopDiscovery();
@@ -394,7 +403,20 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
                 Log.w(TAG, "Frame encode failed", e);
             }
         }
+        feedRemote(data, now);
         cam.addCallbackBuffer(data);
+    }
+
+    /** Sends the frame to remote viewers (copied; same fps limit). Never throws. */
+    private void feedRemote(byte[] data, long now) {
+        RemoteAccess r = remote;
+        if (r == null || paused || now - lastRemoteFrameMs < minFrameIntervalMs) return;
+        if (!r.wantsFrames()) return;
+        int w = frameWidth;
+        int h = frameHeight;
+        if (w <= 0 || h <= 0 || data.length < w * h * 3 / 2) return;
+        lastRemoteFrameMs = now;
+        r.pushFrame(data, w, h, frameRotation());
     }
 
     // ----------------------------------------------------------------- sound
@@ -645,6 +667,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         if (save) edit.apply();
 
         if (audioParam != null && !audioOn) audioHub.forceStop();
+        if (audioParam != null) {
+            RemoteAccess r = remote;
+            if (r != null) r.onAudioChanged();
+        }
         if (reopen && !stopped) {
             torchOn = false;
             releaseCamera();
@@ -701,6 +727,9 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             o.put("orientation", orientationMode);
             o.put("audio", audioOn);
             o.put("audioAvailable", audioAvailable());
+            RemoteAccess r = remote;
+            o.put("remote", r == null ? "off" : r.state());
+            o.put("remoteViewers", r == null ? 0 : r.viewerCount());
             o.put("listeners", audioHub.listenerCount());
             o.put("sampleRate", audioHub.sampleRate());
             int[] battery = readBattery();
@@ -712,6 +741,104 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             Log.w(TAG, "Status JSON failed", e);
         }
         return o;
+    }
+
+    @Override
+    public JSONObject remoteInfo() {
+        JSONObject o = new JSONObject();
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            if (RemoteSettings.isReady(prefs)) {
+                o.put("enabled", true);
+                o.put("db", RemoteSettings.normalizeDb(prefs.getString(RemoteSettings.KEY_DB, "")));
+                o.put("token", prefs.getString(RemoteSettings.KEY_TOKEN, ""));
+                o.put("name", cameraName);
+            } else {
+                o.put("enabled", false);
+            }
+        } catch (JSONException e) {
+            Log.w(TAG, "Remote info JSON failed", e);
+        }
+        return o;
+    }
+
+    // ----------------------------------------------------------- outside access
+
+    /** Starts outside access if it is switched on and configured. Never throws. */
+    private void startRemote(SharedPreferences prefs) {
+        try {
+            if (!prefs.getBoolean(RemoteSettings.KEY_ENABLED, false)) return;
+            String db = RemoteSettings.normalizeDb(prefs.getString(RemoteSettings.KEY_DB, ""));
+            String token = prefs.getString(RemoteSettings.KEY_TOKEN, "");
+            if (db == null || !Protocol.isValidToken(token)) {
+                RemoteAccess.reportConfigError("database address or pairing is missing");
+                return;
+            }
+            RemoteAccess r = new RemoteAccess(new RemoteHost(), db, token,
+                    prefs.getString(RemoteSettings.KEY_TURN_ID, ""),
+                    prefs.getString(RemoteSettings.KEY_TURN_TOKEN, ""));
+            remote = r;
+            r.start();
+        } catch (Throwable t) {
+            Log.w(TAG, "Outside access could not start", t);
+            RemoteAccess.reportConfigError("could not start");
+        }
+    }
+
+    private final class RemoteHost implements RemoteAccess.Host {
+        @Override
+        public Context context() {
+            return getApplicationContext();
+        }
+
+        @Override
+        public String cameraName() {
+            return cameraName;
+        }
+
+        @Override
+        public String password() {
+            return servicePassword;
+        }
+
+        @Override
+        public JSONObject status() {
+            return CameraService.this.status();
+        }
+
+        @Override
+        public String apply(Map<String, String> params) {
+            return CameraService.this.apply(params);
+        }
+
+        @Override
+        public byte[] snapshot() {
+            long before = hub.currentSeq();
+            hub.requestSnapshot();
+            try {
+                FrameHub.Frame f = hub.await(before, 3000);
+                if (f == null) f = hub.latest();
+                return f == null ? null : f.jpeg;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            }
+        }
+
+        @Override
+        public int rotation() {
+            return frameRotation();
+        }
+
+        @Override
+        public boolean soundOn() {
+            return audioOn;
+        }
+
+        @Override
+        public boolean micAllowed() {
+            return audioAvailable();
+        }
     }
 
     /** Returns {percent or -1, charging 0|1}. */

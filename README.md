@@ -1,8 +1,8 @@
 # PhoneCam
 
-Turns an old Android phone into a Wi-Fi security camera. A second phone (or any
-computer) on the same Wi-Fi shows the live picture. No account, no cloud, and
-no monthly fee.
+Turns an old Android phone into a security camera. A second phone (or any
+computer) on the same Wi-Fi shows the live picture, with no account and no
+monthly fee. You can also watch from outside home; see below.
 
 You need two apps:
 
@@ -10,6 +10,21 @@ You need two apps:
 - **PhoneCam Viewer** goes on the **new phone** (the one you watch with).
 
 Android 5.0 or newer is needed.
+
+## Features
+
+- **Watch at home** over Wi-Fi, with no account needed.
+- **Watch from outside home** over the internet. Setup is optional and free.
+- **Upright picture:** stand the old phone upright and the viewer shows tall
+  9:16 video that fills a portrait screen (Picture orientation on Auto).
+- **Fit / Fill button:** switch between the whole picture and filling the screen.
+- **Upright snapshots:** saved photos are the right way up, in Pictures/PhoneCam.
+
+## Watch from outside home
+
+Set this up once, using a free Google (Firebase) account and a free Cloudflare
+account. Then the viewer can watch the camera from anywhere with internet. The
+full steps are in [docs/OUTSIDE-ACCESS.md](docs/OUTSIDE-ACCESS.md).
 
 ## Get the apps
 
@@ -87,8 +102,8 @@ and enter the password if you set one. Tap **Sound on** to listen.
 
 If the viewer finds nothing, or the browser says the site can't be reached:
 
-1. Check that both phones are on the **same Wi-Fi name**. Mobile data does
-   not count, and neither does a guest Wi-Fi network. A different router or
+1. For home viewing, check that both phones are on the **same Wi-Fi name**.
+   Mobile data does not count here, and neither does a guest Wi-Fi network. A different router or
    Wi-Fi extender with a different network name will also not work.
 2. While testing, turn off **mobile data** and any **VPN** on both phones.
 3. Check that the camera app says **Camera is on**.
@@ -114,8 +129,10 @@ If the viewer finds nothing, or the browser says the site can't be reached:
   for it when you press Start; if you said no, allow it in Android's app settings.
   The microphone only runs while someone is listening.
 - **Nothing is recorded.** You watch and listen live; only snapshots are saved.
-- **Keep it on your home Wi-Fi.** The connection is not encrypted. The
-  password is the only protection. Do not open the port to the internet.
+- **Keep home viewing on your home Wi-Fi.** The home connection is not
+  encrypted, so set a password. Outside access is encrypted from phone to
+  phone, but the pairing code must stay private. Do not open the port to the
+  internet.
 - **After a restart,** open PhoneCam Camera and press **Start camera** again.
 
 ## For developers

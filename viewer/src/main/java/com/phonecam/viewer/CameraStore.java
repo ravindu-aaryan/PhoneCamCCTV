@@ -28,7 +28,7 @@ public final class CameraStore {
                 JSONObject o = a.optJSONObject(i);
                 if (o != null) {
                     CameraInfo c = CameraInfo.fromJson(o);
-                    if (c.host.length() > 0) out.add(c);
+                    if (c.hasLan() || c.hasRemote()) out.add(c);
                 }
             }
         } catch (Exception e) {
@@ -41,7 +41,13 @@ public final class CameraStore {
     public static synchronized void save(Context ctx, CameraInfo cam) {
         List<CameraInfo> list = load(ctx);
         for (int i = list.size() - 1; i >= 0; i--) {
-            if (list.get(i).key().equals(cam.key())) list.remove(i);
+            CameraInfo o = list.get(i);
+            if (o.key().equals(cam.key())) {
+                list.remove(i);
+            } else if (cam.hasLan() && cam.hasRemote() && !o.hasLan() && o.hasRemote()
+                    && o.remoteToken.equals(cam.remoteToken)) {
+                list.remove(i); // pairing-code-only entry is merged into the LAN camera
+            }
         }
         list.add(0, cam.copy());
         write(ctx, list);

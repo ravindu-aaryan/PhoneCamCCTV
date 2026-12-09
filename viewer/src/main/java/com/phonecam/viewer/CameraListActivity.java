@@ -23,6 +23,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.phonecam.protocol.Protocol;
+import com.phonecam.protocol.RemotePairing;
 
 import org.json.JSONObject;
 
@@ -87,7 +88,13 @@ public class CameraListActivity extends Activity {
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
                 if (position < 0 || position >= rows.size()) return;
                 Row r = rows.get(position);
-                if (r.type == ROW_CAMERA) connect(withSavedPassword(r.cam));
+                if (r.type != ROW_CAMERA) return;
+                CameraInfo c = withSavedPassword(r.cam);
+                if (!c.hasLan()) {
+                    openViewer(c); // away-only camera: remote mode directly
+                } else {
+                    connect(c);
+                }
             }
         });
         listView.setOnItemLongClickListener(new AdapterView.OnItemLongClickListener() {
@@ -181,7 +188,7 @@ public class CameraListActivity extends Activity {
         rows.clear();
         rows.add(new Row(ROW_HEADER, "Cameras on this Wi-Fi", null, false, false));
         for (CameraInfo c : discovered.values()) {
-            rows.add(new Row(ROW_CAMERA, null, c, isSaved(c.key()), true));
+            rows.add(new Row(ROW_CAMERA, null, withSavedPassword(c), isSaved(c.key()), true));
         }
         rows.add(new Row(ROW_HEADER, "Saved cameras", null, false, false));
         for (CameraInfo c : saved) {
@@ -210,6 +217,10 @@ public class CameraListActivity extends Activity {
         for (CameraInfo s : saved) {
             if (s.key().equals(c.key())) {
                 if (out.password == null) out.password = s.password;
+                if (!out.hasRemote()) {
+                    out.remoteDb = s.remoteDb;
+                    out.remoteToken = s.remoteToken;
+                }
                 break;
             }
         }
@@ -232,6 +243,7 @@ public class CameraListActivity extends Activity {
                 } catch (ApiClient.ApiException e) {
                     err = e;
                 }
+                if (st != null) ApiClient.refreshRemote(cam); // pairing for outside access
                 final JSONObject fst = st;
                 final ApiClient.ApiException ferr = err;
                 main.post(new Runnable() {
@@ -252,15 +264,21 @@ public class CameraListActivity extends Activity {
             String n = st.optString("name", "");
             if (n.length() > 0 && (cam.name == null || cam.name.equals(cam.key()))) cam.name = n;
             CameraStore.save(this, cam);
-            Intent i = new Intent(this, ViewerActivity.class);
-            i.putExtra(CameraInfo.EXTRA, cam.toJson().toString());
-            startActivity(i);
+            openViewer(cam);
         } else if (err.isAuthError()) {
             askPassword(cam, cam.password != null);
+        } else if (cam.hasRemote()) {
+            openViewer(cam); // not reachable at home: the viewer falls back to remote mode
         } else {
             Toast.makeText(this, "Can't reach " + cam.name + " (" + cam.key() + "): "
                     + err.getMessage(), Toast.LENGTH_LONG).show();
         }
+    }
+
+    private void openViewer(CameraInfo cam) {
+        Intent i = new Intent(this, ViewerActivity.class);
+        i.putExtra(CameraInfo.EXTRA, cam.toJson().toString());
+        startActivity(i);
     }
 
     // ---- dialogs ----
@@ -355,16 +373,22 @@ public class CameraListActivity extends Activity {
 
     private void showAddDialog() {
         final EditText input = newInput(InputType.TYPE_CLASS_TEXT, null);
-        input.setHint("192.168.1.20 or 192.168.1.20:" + Protocol.DEFAULT_HTTP_PORT);
+        input.setHint("192.168.1.20 or a pairing code");
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("Add by address")
-                .setMessage("IP address of the camera phone, optionally with :port")
+                .setMessage("IP address of the camera phone (optionally with :port), "
+                        + "or the pairing code shared from the camera app")
                 .setView(input)
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Add", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
-                        CameraInfo c = parseAddress(input.getText().toString());
+                        String text = input.getText().toString();
+                        if (text.contains(Protocol.PAIRING_PREFIX)) {
+                            addByPairingCode(text);
+                            return;
+                        }
+                        CameraInfo c = parseAddress(text);
                         if (c == null) {
                             Toast.makeText(CameraListActivity.this,
                                     "Invalid address. Use e.g. 192.168.1.20 or 192.168.1.20:8080",
@@ -375,6 +399,38 @@ public class CameraListActivity extends Activity {
                     }
                 });
         show(b);
+    }
+
+    private void addByPairingCode(String text) {
+        RemotePairing.Result r;
+        try {
+            r = RemotePairing.decode(text);
+        } catch (IllegalArgumentException e) {
+            Toast.makeText(this, "Invalid pairing code: " + e.getMessage(), Toast.LENGTH_LONG)
+                    .show();
+            return;
+        }
+        CameraInfo c = pairingCamera(saved, r);
+        CameraStore.save(this, c);
+        refresh();
+        Toast.makeText(this, c.hasLan() ? "Pairing updated for " + c.name
+                : c.name + " added (away only)", Toast.LENGTH_LONG).show();
+    }
+
+    /**
+     * Camera for a pairing code: an already saved camera with the same token gets its pairing
+     * refreshed, otherwise a new camera without LAN address is made.
+     */
+    static CameraInfo pairingCamera(List<CameraInfo> saved, RemotePairing.Result r) {
+        for (CameraInfo s : saved) {
+            if (s.hasRemote() && s.remoteToken.equals(r.token)) {
+                CameraInfo c = s.copy();
+                c.remoteDb = r.db;
+                return c;
+            }
+        }
+        String name = r.name == null || r.name.trim().length() == 0 ? "Camera" : r.name.trim();
+        return CameraInfo.remoteOnly(name, r.db, r.token);
     }
 
     /** Parses "host" or "host:port"; returns null when invalid. */
@@ -467,7 +523,8 @@ public class CameraListActivity extends Activity {
                         .inflate(R.layout.item_camera, parent, false);
             }
             ((TextView) v.findViewById(R.id.list_item_name)).setText(r.cam.name);
-            String detail = r.cam.key();
+            String detail = r.cam.hasLan() ? r.cam.key() : "Away only";
+            if (r.cam.hasRemote()) detail += "  🌐";
             if (r.online) detail += "  •  online";
             if (r.cam.authRequired || r.cam.password != null) detail += "  •  password";
             ((TextView) v.findViewById(R.id.list_item_detail)).setText(detail);

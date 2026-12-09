@@ -2,7 +2,9 @@ package com.phonecam.cctv;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.content.Context;
 import android.content.pm.PackageManager;
@@ -16,6 +18,7 @@ import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.Switch;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -67,6 +70,13 @@ public class MainActivity extends Activity {
     private EditText nameField;
     private EditText password;
     private EditText port;
+    private Switch remoteSwitch;
+    private EditText remoteDb;
+    private EditText turnKeyId;
+    private EditText turnKeyToken;
+    private Button shareCode;
+    private Button resetPairing;
+    private TextView remoteStatus;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -85,6 +95,13 @@ public class MainActivity extends Activity {
         nameField = findViewById(R.id.name);
         password = findViewById(R.id.password);
         port = findViewById(R.id.port);
+        remoteSwitch = findViewById(R.id.remote_enabled);
+        remoteDb = findViewById(R.id.remote_db);
+        turnKeyId = findViewById(R.id.turn_key_id);
+        turnKeyToken = findViewById(R.id.turn_key_token);
+        shareCode = findViewById(R.id.share_code);
+        resetPairing = findViewById(R.id.reset_pairing);
+        remoteStatus = findViewById(R.id.remote_status);
 
         cameraChoice.setAdapter(adapter(new String[]{"Back camera", "Front camera"}));
         resolution.setAdapter(adapter(HEIGHT_LABELS));
@@ -110,6 +127,18 @@ public class MainActivity extends Activity {
         nameField.setText(savedName == null || savedName.isEmpty() ? Build.MODEL : savedName);
         password.setText(prefs.getString(CameraService.KEY_PASSWORD, ""));
         port.setText(String.valueOf(prefs.getInt(CameraService.KEY_PORT, 8080)));
+
+        remoteSwitch.setChecked(prefs.getBoolean(RemoteSettings.KEY_ENABLED, false));
+        remoteDb.setText(prefs.getString(RemoteSettings.KEY_DB, ""));
+        turnKeyId.setText(prefs.getString(RemoteSettings.KEY_TURN_ID, ""));
+        turnKeyToken.setText(prefs.getString(RemoteSettings.KEY_TURN_TOKEN, ""));
+        remoteSwitch.setOnCheckedChangeListener((button, checked) -> {
+            // The pairing token is created the first time outside access is switched on.
+            if (checked) RemoteSettings.ensureToken(
+                    getSharedPreferences(CameraService.PREFS, MODE_PRIVATE));
+        });
+        shareCode.setOnClickListener(v -> sharePairingCode());
+        resetPairing.setOnClickListener(v -> confirmResetPairing());
 
         toggle.setOnClickListener(v -> {
             if (CameraService.running) {
@@ -210,6 +239,23 @@ public class MainActivity extends Activity {
                 .putString(CameraService.KEY_NAME, nameField.getText().toString().trim())
                 .apply();
 
+        SharedPreferences prefs = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE);
+        boolean remoteOn = remoteSwitch.isChecked();
+        String db = RemoteSettings.normalizeDb(remoteDb.getText().toString());
+        if (remoteOn && db == null) {
+            Toast.makeText(this, "Outside access needs the Firebase database URL "
+                    + "(https://...). Fix it or switch outside access off.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        SharedPreferences.Editor remoteEdit = prefs.edit()
+                .putBoolean(RemoteSettings.KEY_ENABLED, remoteOn)
+                .putString(RemoteSettings.KEY_DB, db != null ? db : remoteDb.getText().toString().trim())
+                .putString(RemoteSettings.KEY_TURN_ID, turnKeyId.getText().toString().trim())
+                .putString(RemoteSettings.KEY_TURN_TOKEN, turnKeyToken.getText().toString().trim());
+        remoteEdit.apply();
+        if (remoteOn) RemoteSettings.ensureToken(prefs);
+
         CameraService.lastError = null;
         Intent intent = new Intent(this, CameraService.class);
         if (Build.VERSION.SDK_INT >= 26) {
@@ -233,6 +279,12 @@ public class MainActivity extends Activity {
         nameField.setEnabled(!on);
         password.setEnabled(!on);
         port.setEnabled(!on);
+        remoteSwitch.setEnabled(!on);
+        remoteDb.setEnabled(!on);
+        turnKeyId.setEnabled(!on);
+        turnKeyToken.setEnabled(!on);
+        resetPairing.setEnabled(!on);
+        remoteStatus.setText(remoteLine(on));
 
         if (on) {
             String sound = soundLine();
@@ -263,6 +315,69 @@ public class MainActivity extends Activity {
             url.setText("");
             hint.setText("");
         }
+    }
+
+    private String remoteLine(boolean cameraOn) {
+        String state = cameraOn ? RemoteAccess.uiState : "off";
+        String first;
+        switch (state) {
+            case "online":
+                first = "Outside access: online";
+                break;
+            case "connecting":
+                first = "Outside access: connecting";
+                break;
+            case "error": {
+                String d = RemoteAccess.uiDetail;
+                first = "Outside access: error" + (d == null || d.isEmpty() ? "" : ": " + d);
+                break;
+            }
+            default:
+                first = "Outside access: off";
+                break;
+        }
+        if (!cameraOn || state.equals("off")) return first;
+        return first + "\nRelay: " + (RemoteAccess.uiRelay ? "ready" : "not available")
+                + "\nRemote viewers: " + RemoteAccess.uiViewers;
+    }
+
+    /** Validates the fields, saves database and token, opens the share sheet with the code. */
+    private void sharePairingCode() {
+        String db = RemoteSettings.normalizeDb(remoteDb.getText().toString());
+        if (db == null) {
+            Toast.makeText(this, "Enter the Firebase database URL first (https://...).",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE);
+        String token = RemoteSettings.ensureToken(prefs);
+        if (!CameraService.running) prefs.edit().putString(RemoteSettings.KEY_DB, db).apply();
+        String name = nameField.getText().toString().trim();
+        if (name.isEmpty()) name = Build.MODEL;
+        try {
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_TEXT, RemoteSettings.shareText(db, token, name));
+            startActivity(Intent.createChooser(send, "Share pairing code"));
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not share the code: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void confirmResetPairing() {
+        new AlertDialog.Builder(this)
+                .setTitle("Reset pairing?")
+                .setMessage("Every viewer paired so far stops working until you share the new "
+                        + "pairing code with it.")
+                .setPositiveButton("Reset", (DialogInterface d, int which) -> {
+                    RemoteSettings.resetToken(
+                            getSharedPreferences(CameraService.PREFS, MODE_PRIVATE));
+                    Toast.makeText(this, "New pairing created. Share the code again.",
+                            Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private String soundLine() {

@@ -51,6 +51,33 @@ public final class ApiClient {
         return json(c, Protocol.PATH_STATUS);
     }
 
+    /** Status with a custom timeout (used to decide between local and remote mode). */
+    public static JSONObject status(CameraInfo c, int timeoutMs) throws ApiException {
+        return parse(request(c, Protocol.PATH_STATUS, timeoutMs));
+    }
+
+    /**
+     * {@code GET /api/remote}. Throws ApiException with httpCode 404 on older cameras (callers
+     * ignore that).
+     */
+    public static JSONObject remote(CameraInfo c) throws ApiException {
+        return json(c, Protocol.PATH_REMOTE);
+    }
+
+    /**
+     * Blocking: refreshes the stored pairing of a camera reached locally. Returns true when
+     * {@code cam} was changed (and saved by the caller's choice). Never throws.
+     */
+    public static boolean refreshRemote(CameraInfo c) {
+        try {
+            return c.applyRemoteJson(remote(c));
+        } catch (ApiException e) {
+            return false; // 404 from older cameras, or any other problem: keep what we have
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
     public static JSONObject control(CameraInfo c, Map<String, String> params) throws ApiException {
         return json(c, Protocol.PATH_CONTROL + buildQuery(params));
     }
@@ -77,7 +104,10 @@ public final class ApiClient {
     }
 
     private static JSONObject json(CameraInfo c, String pathAndQuery) throws ApiException {
-        byte[] body = request(c, pathAndQuery);
+        return parse(request(c, pathAndQuery));
+    }
+
+    private static JSONObject parse(byte[] body) throws ApiException {
         try {
             return new JSONObject(new String(body, "UTF-8"));
         } catch (JSONException e) {
@@ -88,9 +118,15 @@ public final class ApiClient {
     }
 
     private static byte[] request(CameraInfo c, String pathAndQuery) throws ApiException {
+        return request(c, pathAndQuery, TIMEOUT_MS);
+    }
+
+    private static byte[] request(CameraInfo c, String pathAndQuery, int timeoutMs)
+            throws ApiException {
+        if (!c.hasLan()) throw new ApiException(0, "No address on the home network");
         Response r;
         try {
-            r = get(c.baseUrl() + pathAndQuery, c.authHeader(), TIMEOUT_MS);
+            r = get(c.baseUrl() + pathAndQuery, c.authHeader(), timeoutMs);
         } catch (SocketTimeoutException e) {
             throw new ApiException(0, "Timed out");
         } catch (IOException e) {

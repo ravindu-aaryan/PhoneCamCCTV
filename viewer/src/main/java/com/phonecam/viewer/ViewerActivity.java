@@ -33,6 +33,9 @@ import android.widget.Toast;
 
 import com.phonecam.protocol.Protocol;
 
+import org.webrtc.RendererCommon;
+import org.webrtc.SurfaceViewRenderer;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -56,11 +59,17 @@ public class ViewerActivity extends Activity {
     private static final int REQ_STORAGE = 77;
     private static final String PREFS = "viewer";
     private static final String KEY_SCALE = "scale_mode"; // absent = automatic
+    private static final String KEY_SAVER = "data_saver"; // global, default on
+    private static final long REMOTE_BUSY_MS = 6000;
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private CameraInfo cam;
     private MjpegView video;
+    private SurfaceViewRenderer remoteVideo;
+    private TextView badgeView;
+    private Button btnRetry;
+    private Button btnSaver;
     private View topBar;
     private View bottomBar;
     private TextView nameView;
@@ -99,6 +108,11 @@ public class ViewerActivity extends Activity {
     private int statusGen;          // bumped when a control result is applied
     private AlertDialog dialog;
     private AlertDialog authDialog;
+    private RemoteViewerSession remote; // non-null only in remote mode
+    private boolean remoteMode;
+    private RemoteViewerSession.Phase remotePhase;
+    private String remoteDetail;
+    private Boolean remoteRelay;
     private AudioPlayer audio;      // non-null only while we want sound
     private int audioState = AudioPlayer.CONNECTING;
 
@@ -111,6 +125,16 @@ public class ViewerActivity extends Activity {
         }
     };
 
+    private final Runnable remoteBusyTimeout = new Runnable() {
+        @Override
+        public void run() {
+            if (remoteMode && busy) {
+                busy = false;
+                updateControls();
+            }
+        }
+    };
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -119,7 +143,7 @@ public class ViewerActivity extends Activity {
         } catch (Exception e) {
             cam = null;
         }
-        if (cam == null || cam.host.length() == 0) {
+        if (cam == null || (!cam.hasLan() && !cam.hasRemote())) {
             finish();
             return;
         }
@@ -128,6 +152,10 @@ public class ViewerActivity extends Activity {
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         video = (MjpegView) findViewById(R.id.viewer_video);
+        remoteVideo = (SurfaceViewRenderer) findViewById(R.id.viewer_remote_video);
+        badgeView = (TextView) findViewById(R.id.viewer_badge);
+        btnRetry = (Button) findViewById(R.id.viewer_retry);
+        btnSaver = (Button) findViewById(R.id.viewer_btn_saver);
         topBar = findViewById(R.id.viewer_top);
         bottomBar = findViewById(R.id.viewer_bottom);
         nameView = (TextView) findViewById(R.id.viewer_name);
@@ -173,13 +201,36 @@ public class ViewerActivity extends Activity {
                 updateInfo();
             }
         });
-        video.setOnClickListener(new View.OnClickListener() {
+        View.OnClickListener toggleOverlays = new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 overlaysVisible = !overlaysVisible;
                 int vis = overlaysVisible ? View.VISIBLE : View.GONE;
                 topBar.setVisibility(vis);
                 bottomBar.setVisibility(vis);
+            }
+        };
+        video.setOnClickListener(toggleOverlays);
+        remoteVideo.setOnClickListener(toggleOverlays);
+        btnRetry.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (remote != null) {
+                    remoteDetail = null;
+                    remote.retry();
+                } else {
+                    stopViewing();
+                    startViewing();
+                }
+            }
+        });
+        btnSaver.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                boolean on = !saverOn();
+                prefs().edit().putBoolean(KEY_SAVER, on).apply();
+                if (remote != null) remote.setDataSaver(on);
+                updateControls();
             }
         });
 
@@ -298,6 +349,8 @@ public class ViewerActivity extends Activity {
     private void applyScale() {
         boolean fill = fillActive();
         video.setScaleMode(fill ? MjpegView.SCALE_FILL : MjpegView.SCALE_FIT);
+        remoteVideo.setScalingType(fill ? RendererCommon.ScalingType.SCALE_ASPECT_FILL
+                : RendererCommon.ScalingType.SCALE_ASPECT_FIT);
         if (btnFill != null) btnFill.setText(fill ? "⊡\nFit" : "⤢\nFill");
     }
 
@@ -338,23 +391,190 @@ public class ViewerActivity extends Activity {
         viewing = true;
         pollInFlight = false;
         busy = false;
+        remoteMode = false;
+        remotePhase = null;
+        remoteDetail = null;
+        remoteRelay = null;
         exec = Executors.newSingleThreadExecutor();
         streamState = MjpegView.STATE_CONNECTING;
+        showViews(false);
         updateStateText();
+        updateBadge();
+        updateControls();
+        if (cam.hasLan()) {
+            probeLocal();
+        } else {
+            startRemote();
+        }
+    }
+
+    /** Shows the MJPEG view (local) or the WebRTC renderer (remote), never both. */
+    private void showViews(boolean remoteVisible) {
+        video.setVisibility(remoteVisible ? View.GONE : View.VISIBLE);
+        remoteVideo.setVisibility(remoteVisible ? View.VISIBLE : View.GONE);
+        btnRetry.setVisibility(View.GONE);
+    }
+
+    /** REMOTE.md section 9: local first (2 s), then remote if paired, else the can't-reach text. */
+    private void probeLocal() {
+        final ExecutorService ex = exec;
+        final int s = session;
+        final Context app = getApplicationContext();
+        final CameraInfo probe = cam.copy();
+        try {
+            ex.submit(new Runnable() {
+                @Override
+                public void run() {
+                    JSONObject st = null;
+                    ApiClient.ApiException err = null;
+                    boolean changed = false;
+                    try {
+                        st = ApiClient.status(probe, 2000);
+                    } catch (ApiClient.ApiException e) {
+                        err = e;
+                    } catch (RuntimeException e) {
+                        err = new ApiClient.ApiException(0, String.valueOf(e.getMessage()));
+                    }
+                    if (st != null) {
+                        changed = ApiClient.refreshRemote(probe);
+                        if (changed) CameraStore.save(app, probe);
+                    }
+                    final JSONObject fst = st;
+                    final ApiClient.ApiException ferr = err;
+                    final boolean fchanged = changed;
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!alive(s)) return;
+                            if (fchanged) {
+                                cam.remoteDb = probe.remoteDb;
+                                cam.remoteToken = probe.remoteToken;
+                            }
+                            if (ferr == null) {
+                                startLocal(fst);
+                            } else if (ferr.isAuthError()) {
+                                handleAuth();
+                            } else if (cam.hasRemote()) {
+                                startRemote();
+                            } else {
+                                startLocal(null);
+                                errorView.setText(CANT_REACH);
+                                errorView.setVisibility(View.VISIBLE);
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException e) {
+            // executor was shut down
+        }
+    }
+
+    static final String CANT_REACH =
+            "Can't reach the camera. Connect once at home, or add a pairing code.";
+
+    private void startLocal(JSONObject firstStatus) {
+        remoteMode = false;
+        showViews(false);
+        updateBadge();
         video.setSource(cam.baseUrl() + Protocol.PATH_VIDEO, cam.authHeader());
         video.start();
+        if (firstStatus != null) applyStatus(firstStatus);
         main.removeCallbacks(pollTick);
         main.post(pollTick);
+        updateStateText();
         updateControls();
         updateAudio();
+    }
+
+    private void startRemote() {
+        remoteMode = true;
+        remotePhase = RemoteViewerSession.Phase.CHECKING;
+        showViews(true);
+        stopAudio();
+        applyScale();
+        final RemoteViewerSession me = new RemoteViewerSession(this, main, cam, remoteVideo,
+                saverOn(), soundMuted(), new RemoteViewerSession.Listener() {
+            @Override
+            public void onPhase(RemoteViewerSession.Phase phase, String detail) {
+                if (remote == null || !viewing || destroyed) return;
+                remotePhase = phase;
+                remoteDetail = detail;
+                if (phase != RemoteViewerSession.Phase.CONNECTED) remoteRelay = null;
+                btnRetry.setVisibility(phase == RemoteViewerSession.Phase.TIMEOUT
+                        || phase == RemoteViewerSession.Phase.ERROR ? View.VISIBLE : View.GONE);
+                updateStateText();
+                updateBadge();
+            }
+
+            @Override
+            public void onAuthFailed() {
+                if (remote == null || !viewing || destroyed) return;
+                handleAuth();
+            }
+
+            @Override
+            public void onStatus(JSONObject st) {
+                if (remote == null || !viewing || destroyed) return;
+                main.removeCallbacks(remoteBusyTimeout);
+                busy = false;
+                statusGen++;
+                applyStatus(st);
+            }
+
+            @Override
+            public void onRoute(Boolean relay) {
+                if (remote == null || !viewing || destroyed) return;
+                remoteRelay = relay;
+                updateBadge();
+            }
+
+            @Override
+            public void onFirstFrame() {
+            }
+
+            @Override
+            public void onSnapshot(byte[] jpeg, int rotationDegrees) {
+                if (destroyed) return;
+                int turns = (RemoteChannel.quarterTurns(rotationDegrees) + manualRot) % 4;
+                saveSnapshotAsync(jpeg, turns);
+            }
+
+            @Override
+            public void onRequestError(String message, boolean snapshot) {
+                if (remote == null || !viewing || destroyed) return;
+                if (snapshot) {
+                    snapshotBusy = false;
+                } else {
+                    main.removeCallbacks(remoteBusyTimeout);
+                    busy = false;
+                }
+                updateControls();
+                toast((snapshot ? "Snapshot failed: " : "Failed: ") + message);
+            }
+        });
+        remote = me;
+        updateStateText();
+        updateBadge();
+        updateControls();
+        me.start();
+    }
+
+    private boolean saverOn() {
+        return prefs().getBoolean(KEY_SAVER, true);
     }
 
     private void stopViewing() {
         viewing = false;
         session++;
         main.removeCallbacks(pollTick);
+        main.removeCallbacks(remoteBusyTimeout);
         stopAudio();
         if (video != null) video.stop();
+        RemoteViewerSession r = remote;
+        remote = null;
+        if (r != null) r.stop();
+        remoteMode = false;
         if (exec != null) {
             exec.shutdownNow();
             exec = null;
@@ -413,6 +633,15 @@ public class ViewerActivity extends Activity {
     private void sendControl(String key, String value) {
         final ExecutorService ex = exec;
         if (busy || ex == null || ex.isShutdown() || !viewing) return;
+        if (remoteMode) {
+            if (remote == null) return;
+            busy = true;
+            updateControls();
+            main.removeCallbacks(remoteBusyTimeout);
+            main.postDelayed(remoteBusyTimeout, REMOTE_BUSY_MS);
+            remote.sendControl(key, value);
+            return;
+        }
         busy = true;
         updateControls();
         final int s = session;
@@ -487,6 +716,45 @@ public class ViewerActivity extends Activity {
     private void updateStateText() {
         String t;
         int color = 0xFFFFFFFF;
+        if (remoteMode) {
+            RemoteViewerSession.Phase p = remotePhase == null
+                    ? RemoteViewerSession.Phase.CHECKING : remotePhase;
+            switch (p) {
+                case CONNECTED:
+                    t = "Live";
+                    color = 0xFF69F0AE;
+                    break;
+                case RECONNECTING:
+                    t = "Connection lost – reconnecting…";
+                    color = 0xFFFFAB40;
+                    break;
+                case OFFLINE:
+                    t = "Camera is offline – retrying";
+                    color = 0xFFFFAB40;
+                    break;
+                case NETWORK:
+                    t = "No connection to the internet service – retrying";
+                    color = 0xFFFFAB40;
+                    break;
+                case TIMEOUT:
+                    t = "Couldn't connect";
+                    color = 0xFFFF5252;
+                    break;
+                case ERROR:
+                    t = remoteErrorText(remoteDetail);
+                    color = 0xFFFF5252;
+                    break;
+                case CHECKING:
+                    t = "Checking camera…";
+                    break;
+                default:
+                    t = "Connecting…";
+                    break;
+            }
+            stateView.setText(t);
+            stateView.setTextColor(color);
+            return;
+        }
         if (streamState == MjpegView.STATE_LIVE) {
             t = "Live";
             color = 0xFF69F0AE;
@@ -500,8 +768,30 @@ public class ViewerActivity extends Activity {
         stateView.setTextColor(color);
     }
 
+    static String remoteErrorText(String detail) {
+        if (detail == null || detail.length() == 0) return "Couldn't connect";
+        if (detail.equalsIgnoreCase("busy")) return "Camera is busy (too many viewers)";
+        return "Camera: " + detail;
+    }
+
+    /** Top-right badge: Home / Away · Direct / Away · Relay / Camera offline. */
+    static String badgeText(boolean remoteMode, RemoteViewerSession.Phase phase, Boolean relay) {
+        if (!remoteMode) return "Home";
+        if (phase == RemoteViewerSession.Phase.OFFLINE) return "Camera offline";
+        if (phase == RemoteViewerSession.Phase.CONNECTED && relay != null) {
+            return relay ? "Away · Relay" : "Away · Direct";
+        }
+        return "Away";
+    }
+
+    private void updateBadge() {
+        if (badgeView == null) return;
+        badgeView.setText(badgeText(remoteMode, remotePhase, remoteRelay));
+    }
+
     private void updateInfo() {
-        infoView.setText(formatInfo(streamState == MjpegView.STATE_LIVE ? fps : 0, status));
+        infoView.setText(formatInfo(!remoteMode && streamState == MjpegView.STATE_LIVE ? fps : 0,
+                status));
     }
 
     private void updateControls() {
@@ -519,6 +809,9 @@ public class ViewerActivity extends Activity {
         btnPause.setEnabled(on);
         zoomBar.setEnabled(on);
         btnRotate.setEnabled(true);
+        btnRotate.setVisibility(remoteMode ? View.GONE : View.VISIBLE);
+        btnSaver.setVisibility(remoteMode ? View.VISIBLE : View.GONE);
+        btnSaver.setText(saverOn() ? "📶\nSaver" : "📶\nHD");
         btnOrient.setVisibility(has && status.has("orientation") ? View.VISIBLE : View.GONE);
         btnOrient.setEnabled(on);
         btnSnapshot.setEnabled(!snapshotBusy);
@@ -694,6 +987,13 @@ public class ViewerActivity extends Activity {
 
     /** Starts or stops the player so it matches state: started, not muted, camera has sound. */
     private void updateAudio() {
+        if (remoteMode) {
+            // WebRTC plays the sound itself; the button only mutes/unmutes its track
+            stopAudio();
+            if (remote != null) remote.setMuted(soundMuted());
+            updateSoundButton();
+            return;
+        }
         boolean want = viewing && !destroyed && soundOnAtCamera() && soundMicAvailable()
                 && !soundMuted();
         if (want && audio == null) {
@@ -819,10 +1119,44 @@ public class ViewerActivity extends Activity {
         }
     }
 
+    /** Saves a snapshot received over WebRTC (rotated upright) on a background thread. */
+    private void saveSnapshotAsync(final byte[] jpeg, final int turns) {
+        final Context app = getApplicationContext();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String err = saveJpeg(app, rotateJpeg(jpeg, turns),
+                        snapshotFileName(new Date()));
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        snapshotBusy = false;
+                        if (destroyed || isFinishing()) return;
+                        updateControls();
+                        if (err == null) {
+                            toast("Saved to Pictures/PhoneCam");
+                        } else {
+                            toast("Could not save snapshot: " + err);
+                        }
+                    }
+                });
+            }
+        }, "phonecam-snapshot-save").start();
+    }
+
     private void takeSnapshot() {
         if (snapshotBusy) return;
         snapshotBusy = true;
         updateControls();
+        if (remoteMode) {
+            if (remote != null) {
+                remote.requestSnapshot(); // result arrives in the session listener
+            } else {
+                snapshotBusy = false;
+                updateControls();
+            }
+            return;
+        }
         final Context app = getApplicationContext();
         final byte[] fallback = video.getLatestJpeg();
         final int turns = displayedRotation();
