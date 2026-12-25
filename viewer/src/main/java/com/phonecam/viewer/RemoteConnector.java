@@ -1,5 +1,6 @@
 package com.phonecam.viewer;
 
+import com.phonecam.protocol.FirebaseException;
 import com.phonecam.protocol.FirebaseRest;
 import com.phonecam.protocol.Protocol;
 
@@ -8,6 +9,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -26,14 +29,15 @@ public final class RemoteConnector {
 
     public enum State {
         CHECKING,     // looking at cam.online
-        OFFLINE,      // camera not online (terminal for this attempt)
+        OFFLINE,      // camera not online (terminal; detail = cam.online in ms, "0" if missing)
+        DENIED,       // Firebase answered 401/403 or revoked access (terminal)
         WAITING,      // request written, waiting for the offer
         ANSWERING,    // offer received, building the answer
         ANSWERED,     // answer written, waiting for CONNECTED
         CONNECTED,
         ERROR,        // camera said {"error":..} or a local failure (detail = message)
         NETWORK,      // Firebase unreachable (detail = message)
-        TIMEOUT       // no CONNECTED in time; req was deleted
+        TIMEOUT       // no CONNECTED in time; req deleted (detail = Diagnostics.timeoutKind)
     }
 
     public interface Listener {
@@ -65,6 +69,10 @@ public final class RemoteConnector {
     private final Listener listener;
     private final long connectTimeoutMs;
     private final ScheduledThreadPoolExecutor net;
+    private final String token;
+    private volatile LogSink log;
+    private volatile Boolean offerHasTurn; // null until the offer arrived
+    private String lastStreamError;        // stream thread only
 
     private final Object lock = new Object();
     private State state;
@@ -83,6 +91,7 @@ public final class RemoteConnector {
     public RemoteConnector(FirebaseRest fb, String token, String sid, Peer peer,
                            Listener listener, long connectTimeoutMs) {
         this.fb = fb;
+        this.token = token;
         this.root = Protocol.remoteRoot(token);
         this.sid = sid;
         this.peer = peer;
@@ -103,22 +112,46 @@ public final class RemoteConnector {
         return sid;
     }
 
+    /** Where to write the session log; call before {@link #start()}. */
+    public void setLog(LogSink sink) {
+        log = sink;
+    }
+
+    /** Logs one line; the pairing token never appears in it. */
+    private void log(String line) {
+        LogSink l = log;
+        if (l != null) l.log(line.replace(token, "<token>"));
+    }
+
+    /** Ends the attempt for a failed Firebase request: DENIED for 401/403, else NETWORK. */
+    private void fail(String what, IOException e, boolean closePeer) {
+        log("Error: " + what + " failed: " + msg(e));
+        if (isDenied(e)) finish(State.DENIED, null, closePeer);
+        else finish(State.NETWORK, msg(e), closePeer);
+    }
+
+    private static boolean isDenied(Exception e) {
+        return e instanceof FirebaseException
+                && Diagnostics.isDenied(((FirebaseException) e).httpCode);
+    }
+
     private String reqPath() {
         return root + "/req/" + sid;
     }
 
-    /** Camera online if updated in the last 180 s; a timestamp in the future counts as online. */
     static boolean isOnline(String camJson, long nowMs) {
-        if (camJson == null) return false;
+        return Presence.isOnline(lastSeen(camJson), nowMs);
+    }
+
+    /** {@code cam.online} of the presence JSON, 0 when missing or unreadable. */
+    static long lastSeen(String camJson) {
+        if (camJson == null) return 0;
         String t = camJson.trim();
-        if (t.length() == 0 || t.equals("null")) return false;
+        if (t.length() == 0 || t.equals("null")) return 0;
         try {
-            JSONObject o = new JSONObject(t);
-            long online = o.optLong("online", 0);
-            if (online <= 0) return false;
-            return online > nowMs || nowMs - online < Protocol.PRESENCE_ONLINE_MS;
+            return Math.max(0, new JSONObject(t).optLong("online", 0));
         } catch (JSONException e) {
-            return false;
+            return 0;
         }
     }
 
@@ -146,13 +179,17 @@ public final class RemoteConnector {
     private void begin() {
         if (isFinished()) return;
         try {
-            String cam = fb.get(root + "/cam");
-            if (!isOnline(cam, System.currentTimeMillis())) {
-                finish(State.OFFLINE, null, false);
+            long seen = lastSeen(fb.get(root + "/cam"));
+            long now = System.currentTimeMillis();
+            boolean online = Presence.isOnline(seen, now);
+            log("Presence: camera " + (online ? "online" : "offline")
+                    + " (last seen " + RelativeTime.format(seen, now) + ")");
+            if (!online) {
+                finish(State.OFFLINE, String.valueOf(seen), false);
                 return;
             }
         } catch (IOException e) {
-            finish(State.NETWORK, msg(e), false);
+            fail("presence check", e, false);
             return;
         }
         if (isFinished()) return;
@@ -165,7 +202,13 @@ public final class RemoteConnector {
 
             @Override
             public void onError(Exception e) {
-                // The stream retries by itself; the connect timeout covers a dead network.
+                String m = String.valueOf(e.getMessage());
+                if (!m.equals(lastStreamError)) { // it retries often: log each problem once
+                    lastStreamError = m;
+                    log("Error: listening for the offer: " + m);
+                }
+                if (isDenied(e)) finish(State.DENIED, null, true);
+                // Otherwise the stream retries by itself; the timeout covers a dead network.
             }
         });
         synchronized (lock) {
@@ -180,8 +223,9 @@ public final class RemoteConnector {
             synchronized (lock) {
                 requestWritten = true;
             }
+            log("Request sent (session " + sid + ")");
         } catch (IOException e) {
-            finish(State.NETWORK, msg(e), false);
+            fail("sending the request", e, false);
             return;
         }
         synchronized (lock) {
@@ -251,7 +295,7 @@ public final class RemoteConnector {
     }
 
     private void onTimeout() {
-        finish(State.TIMEOUT, null, true);
+        finish(State.TIMEOUT, Diagnostics.timeoutKind(offerHasTurn), true);
     }
 
     /** Terminal state: close the stream, delete our request, close the peer, report once. */
@@ -262,6 +306,7 @@ public final class RemoteConnector {
             state = s;
             if (timeout != null) timeout.cancel(false);
         }
+        log("Attempt ended: " + s + (detail == null || s == State.OFFLINE ? "" : " (" + detail + ")"));
         if (closePeer) peer.close();
         cleanupAsync();
         post(s, detail);
@@ -300,7 +345,8 @@ public final class RemoteConnector {
 
     private void onStreamEvent(String event, String path, String data) {
         if (event.equals("cancel") || event.equals("auth_revoked")) {
-            finish(State.ERROR, "Database refused access (check the Firebase rules)", true);
+            log("Error: database refused access (" + event + ")");
+            finish(State.DENIED, null, true);
             return;
         }
         JSONObject cur;
@@ -327,6 +373,11 @@ public final class RemoteConnector {
             offerHandled = true;
             state = State.ANSWERING;
         }
+        List<String> urls = new ArrayList<String>();
+        for (RemoteIce.Server server : RemoteIce.parse(ice)) urls.addAll(server.urls);
+        boolean relay = Diagnostics.hasTurn(urls);
+        offerHasTurn = relay;
+        log("Offer received; relay (TURN): " + (relay ? "yes" : "no") + "; ICE servers: " + urls);
         post(State.ANSWERING, null);
         peer.answer(offer, ice, new AnswerCallback() {
             @Override
@@ -341,6 +392,7 @@ public final class RemoteConnector {
 
             @Override
             public void onFailure(String message) {
+                log("Error: " + message);
                 finish(State.ERROR, message, true);
             }
         });
@@ -381,8 +433,9 @@ public final class RemoteConnector {
         if (isFinished()) return;
         try {
             fb.put(reqPath() + "/answer", FirebaseRest.jsonString(sdp));
+            log("Answer sent");
         } catch (IOException e) {
-            finish(State.NETWORK, msg(e), true);
+            fail("sending the answer", e, true);
             return;
         }
         boolean changed = false;

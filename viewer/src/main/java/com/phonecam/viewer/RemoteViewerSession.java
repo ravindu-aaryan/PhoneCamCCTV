@@ -61,9 +61,10 @@ public final class RemoteViewerSession {
         CONNECTING,    // request/offer/answer exchange, ICE
         CONNECTED,     // data channel authenticated, media flowing
         RECONNECTING,  // lost the link, new attempt scheduled
-        OFFLINE,       // camera offline, retrying every 10 s
+        OFFLINE,       // camera offline, retrying every 10 s (detail = last seen, ms)
+        DENIED,        // Firebase refused access (401/403): waits for retry()
         NETWORK,       // no internet / database unreachable, retrying
-        TIMEOUT,       // could not connect in 30 s: waits for retry()
+        TIMEOUT,       // could not connect: waits for retry() (detail = Diagnostics kind)
         ERROR          // camera refused ("busy", ...): waits for retry()
     }
 
@@ -98,6 +99,7 @@ public final class RemoteViewerSession {
     private final Handler main;
     private final SurfaceViewRenderer renderer;
     private final Listener listener;
+    private final LogSink log;
     private final SecureRandom random = new SecureRandom();
     private final ScheduledThreadPoolExecutor rtc;
 
@@ -126,11 +128,12 @@ public final class RemoteViewerSession {
 
     public RemoteViewerSession(Context ctx, Handler main, CameraInfo cam,
                                SurfaceViewRenderer renderer, boolean dataSaver,
-                               boolean muted, Listener listener) {
+                               boolean muted, LogSink log, Listener listener) {
         this.appContext = ctx.getApplicationContext();
         this.main = main;
         this.renderer = renderer;
         this.listener = listener;
+        this.log = log;
         this.db = cam.remoteDb;
         this.token = cam.remoteToken;
         this.password = cam.password;
@@ -181,6 +184,11 @@ public final class RemoteViewerSession {
 
     /** Releases everything. After this the session is unusable. Call on the main thread. */
     public void stop() {
+        stop(null);
+    }
+
+    /** Like {@link #stop()}; {@code released} runs on the main thread once everything is closed. */
+    public void stop(final Runnable released) {
         if (stopped) return;
         stopped = true;
         if (started) renderer.release();
@@ -192,10 +200,12 @@ public final class RemoteViewerSession {
                 public void run() {
                     disposeAll();
                     if (egl != null) egl.release();
+                    if (released != null) main.post(released);
                 }
             });
         } catch (RejectedExecutionException e) {
             // never started
+            if (released != null) main.post(released);
         }
         rtc.shutdown();
     }
@@ -352,6 +362,8 @@ public final class RemoteViewerSession {
                 });
             }
         });
+        a.connector.setLog(log);
+        log.log("Connecting (new attempt)");
         a.connector.start();
     }
 
@@ -398,13 +410,18 @@ public final class RemoteViewerSession {
                 break;
             case OFFLINE:
                 teardownAttempt();
-                phase(Phase.OFFLINE, null);
+                phase(Phase.OFFLINE, detail);
                 scheduleRetry(OFFLINE_RETRY_MS);
                 break;
             case NETWORK:
                 teardownAttempt();
                 phase(Phase.NETWORK, detail);
                 scheduleRetry(nextBackoff());
+                break;
+            case DENIED:
+                teardownAttempt();
+                halted = true;
+                phase(Phase.DENIED, null);
                 break;
             case ERROR:
                 teardownAttempt();
@@ -414,7 +431,7 @@ public final class RemoteViewerSession {
             case TIMEOUT:
                 teardownAttempt();
                 halted = true;
-                phase(Phase.TIMEOUT, null);
+                phase(Phase.TIMEOUT, detail);
                 break;
             case CONNECTED:
             default:
@@ -438,6 +455,8 @@ public final class RemoteViewerSession {
         boolean connected;
         boolean disposed;
         boolean authFailed;
+        Boolean offerHasTurn;
+        String loggedCandidates;
 
         // ---- RemoteConnector.Peer (called from the stream thread: hop to rtc) ----
 
@@ -466,12 +485,15 @@ public final class RemoteViewerSession {
         private void createPeer(String offerSdp, JSONArray ice, RemoteConnector.AnswerCallback cb) {
             answerCb = cb;
             List<PeerConnection.IceServer> servers = new ArrayList<PeerConnection.IceServer>();
+            List<String> urls = new ArrayList<String>();
             for (RemoteIce.Server s : RemoteIce.parse(ice)) {
+                urls.addAll(s.urls);
                 PeerConnection.IceServer.Builder b = PeerConnection.IceServer.builder(s.urls);
                 if (s.username != null) b.setUsername(s.username);
                 if (s.credential != null) b.setPassword(s.credential);
                 servers.add(b.createIceServer());
             }
+            offerHasTurn = Diagnostics.hasTurn(urls);
             PeerConnection.RTCConfiguration cfg = new PeerConnection.RTCConfiguration(servers);
             cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
             cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE;
@@ -580,6 +602,7 @@ public final class RemoteViewerSession {
 
         @Override
         public void onIceConnectionChange(PeerConnection.IceConnectionState newState) {
+            log.log("ICE connection: " + newState);
         }
 
         @Override
@@ -588,6 +611,7 @@ public final class RemoteViewerSession {
 
         @Override
         public void onIceGatheringChange(final PeerConnection.IceGatheringState newState) {
+            log.log("ICE gathering: " + newState);
             if (newState != PeerConnection.IceGatheringState.COMPLETE) return;
             onRtc(new Runnable() {
                 @Override
@@ -656,6 +680,7 @@ public final class RemoteViewerSession {
 
         @Override
         public void onConnectionChange(final PeerConnection.PeerConnectionState newState) {
+            log.log("Peer connection: " + newState);
             onRtc(new Runnable() {
                 @Override
                 public void run() {
@@ -713,6 +738,7 @@ public final class RemoteViewerSession {
 
         @Override
         public void onAuth(boolean ok) {
+            log.log(ok ? "Camera accepted the password" : "Error: camera rejected the password");
             if (!ok) {
                 authFailed = true;
                 halted = true;
@@ -749,6 +775,7 @@ public final class RemoteViewerSession {
 
         @Override
         public void onError(String message, boolean snapshot) {
+            log.log("Error: " + message);
             requestError(message, snapshot);
         }
     }
@@ -798,6 +825,7 @@ public final class RemoteViewerSession {
         if (a != current || a.disposed || stopped) return;
         if (a.authFailed) return; // waiting for a password
         boolean was = a.connected;
+        log.log("Error: link lost: " + why);
         teardownAttempt();
         if (halted) return;
         if (was) {
@@ -805,7 +833,7 @@ public final class RemoteViewerSession {
             scheduleRetry(nextBackoff());
         } else {
             halted = true;
-            phase(Phase.TIMEOUT, why);
+            phase(Phase.TIMEOUT, Diagnostics.timeoutKind(a.offerHasTurn));
         }
     }
 
@@ -842,7 +870,7 @@ public final class RemoteViewerSession {
         }
     }
 
-    private void pollStats(Attempt a) {
+    private void pollStats(final Attempt a) {
         if (a != current || a.disposed || a.pc == null) return;
         a.pc.getStats(new RTCStatsCollectorCallback() {
             @Override
@@ -853,6 +881,16 @@ public final class RemoteViewerSession {
                     map.put(e.getKey(), new RemoteStats.Entry(st.getType(), st.getMembers()));
                 }
                 final Boolean relay = RemoteStats.isRelay(map);
+                final String types = RemoteStats.candidateTypes(map);
+                onRtc(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (types != null && !types.equals(a.loggedCandidates)) {
+                            a.loggedCandidates = types;
+                            log.log("Selected candidates: " + types);
+                        }
+                    }
+                });
                 emit(new Runnable() {
                     @Override
                     public void run() {
