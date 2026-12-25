@@ -40,6 +40,18 @@ final class RemoteStats {
         return "relay".equals(lt) || "relay".equals(rt);
     }
 
+    /** "local host, remote relay" for the selected pair, or null when unknown. */
+    static String candidateTypes(Map<String, Entry> stats) {
+        Entry pair = selectedPair(stats);
+        if (pair == null) return null;
+        Entry local = stats.get(str(pair.members.get("localCandidateId")));
+        Entry remote = stats.get(str(pair.members.get("remoteCandidateId")));
+        String lt = local == null ? null : str(local.members.get("candidateType"));
+        String rt = remote == null ? null : str(remote.members.get("candidateType"));
+        if (lt == null && rt == null) return null;
+        return "local " + lt + ", remote " + rt;
+    }
+
     private static Entry selectedPair(Map<String, Entry> stats) {
         // 1. transport.selectedCandidatePairId
         for (Entry e : stats.values()) {

@@ -3,6 +3,8 @@ package com.phonecam.viewer;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -21,6 +23,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.InputType;
 import android.view.View;
@@ -45,8 +48,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -61,6 +66,7 @@ public class ViewerActivity extends Activity {
     private static final String KEY_SCALE = "scale_mode"; // absent = automatic
     private static final String KEY_SAVER = "data_saver"; // global, default on
     private static final long REMOTE_BUSY_MS = 6000;
+    private static final long SWITCH_TICK_MS = 1000;
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
@@ -115,6 +121,28 @@ public class ViewerActivity extends Activity {
     private Boolean remoteRelay;
     private AudioPlayer audio;      // non-null only while we want sound
     private int audioState = AudioPlayer.CONNECTING;
+    private final SessionLog sessionLog = new SessionLog();
+    private final CameraWarnings warnings = new CameraWarnings();
+    private View warningRow;
+    private TextView warningText;
+    private Button btnDetails;
+    private ModeSwitcher switcher = new ModeSwitcher();
+    private boolean pollOk;          // the last local status poll succeeded
+
+    private final Runnable switchTick = new Runnable() {
+        @Override
+        public void run() {
+            if (!viewing || destroyed) return;
+            main.postDelayed(this, SWITCH_TICK_MS);
+            switcher.setCapabilities(cam.hasLan(), cam.hasRemote());
+            ModeSwitcher.Action a = switcher.tick(SystemClock.elapsedRealtime());
+            if (a == ModeSwitcher.Action.GO_AWAY) {
+                switchMode(true);
+            } else if (a == ModeSwitcher.Action.PROBE) {
+                probeHome();
+            }
+        }
+    };
 
     private final Runnable pollTick = new Runnable() {
         @Override
@@ -177,6 +205,23 @@ public class ViewerActivity extends Activity {
         btnFill = (Button) findViewById(R.id.viewer_btn_fill);
         btnOrient = (Button) findViewById(R.id.viewer_btn_orient);
 
+        warningRow = findViewById(R.id.viewer_warning_row);
+        warningText = (TextView) findViewById(R.id.viewer_warning);
+        findViewById(R.id.viewer_warning_close).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                warnings.dismiss();
+                warningRow.setVisibility(View.GONE);
+            }
+        });
+        btnDetails = (Button) findViewById(R.id.viewer_details);
+        btnDetails.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showDetails();
+            }
+        });
+
         nameView.setText(cam.name);
         manualRot = ((prefs().getInt(rotationKey(), 0) % 4) + 4) % 4;
         applyRotation();
@@ -186,6 +231,7 @@ public class ViewerActivity extends Activity {
             public void onStateChanged(int state, String message) {
                 if (!viewing || destroyed) return;
                 streamState = state;
+                reportLocalHealth();
                 if (state == MjpegView.STATE_AUTH_FAILED) {
                     handleAuth();
                     return;
@@ -388,6 +434,17 @@ public class ViewerActivity extends Activity {
 
     private void startViewing() {
         if (viewing || destroyed || authDialog != null) return;
+        switcher = new ModeSwitcher();
+        beginViewing();
+        if (cam.hasLan()) {
+            probeLocal();
+        } else {
+            startRemote();
+        }
+    }
+
+    /** Fresh state for a mode that is about to start. */
+    private void beginViewing() {
         viewing = true;
         pollInFlight = false;
         busy = false;
@@ -401,10 +458,102 @@ public class ViewerActivity extends Activity {
         updateStateText();
         updateBadge();
         updateControls();
-        if (cam.hasLan()) {
-            probeLocal();
+        main.removeCallbacks(switchTick);
+        main.postDelayed(switchTick, SWITCH_TICK_MS);
+    }
+
+    // ---- automatic Home / Away switching ----
+
+    /** Tears the current mode down completely, then starts the other one. */
+    private void switchMode(final boolean toAway) {
+        sessionLog.log(toAway ? "Home stream failed: switching to internet"
+                : "Camera reachable on the home network: switching to Home Wi-Fi");
+        final RemoteViewerSession old = remote;
+        remote = null;
+        stopViewing();
+        status = null;
+        fps = 0;
+        snapshotBusy = false;
+        errorView.setVisibility(View.GONE);
+        pausedView.setVisibility(View.GONE);
+        zoomRow.setVisibility(View.GONE);
+        warningRow.setVisibility(View.GONE);
+        beginViewing();
+        remoteMode = toAway;
+        updateStateText();
+        updateBadge();
+        updateInfo();
+        updateControls();
+        toast(toAway ? "Switched to internet" : "Switched to Home Wi-Fi");
+        final int s = session;
+        Runnable next = new Runnable() {
+            @Override
+            public void run() {
+                if (!alive(s)) return;
+                if (toAway) {
+                    startRemote();
+                } else {
+                    startLocal(null);
+                }
+            }
+        };
+        if (old != null) {
+            old.stop(next);
         } else {
-            startRemote();
+            next.run();
+        }
+    }
+
+    /** Tells the switcher whether Home mode works; a paused but reachable camera is fine. */
+    private void reportLocalHealth() {
+        boolean paused = pollOk && status != null && status.optBoolean("paused");
+        switcher.localStream(streamState == MjpegView.STATE_LIVE || paused,
+                SystemClock.elapsedRealtime());
+    }
+
+    /** Away mode: is the camera back on this network? */
+    private void probeHome() {
+        final ExecutorService ex = exec;
+        if (ex == null || ex.isShutdown()) return;
+        final int s = session;
+        final Context app = getApplicationContext();
+        final CameraInfo probe = cam.copy();
+        try {
+            ex.submit(new Runnable() {
+                @Override
+                public void run() {
+                    boolean ok = false;
+                    boolean changed = false;
+                    try {
+                        ApiClient.status(probe, 2000);
+                        ok = true;
+                        changed = ApiClient.refreshRemote(probe);
+                        if (changed) CameraStore.save(app, probe);
+                    } catch (ApiClient.ApiException e) {
+                        // not at home
+                    } catch (RuntimeException e) {
+                        // not at home
+                    }
+                    final boolean fok = ok;
+                    final boolean fchanged = changed;
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!alive(s)) return;
+                            if (fchanged) {
+                                cam.remoteDb = probe.remoteDb;
+                                cam.remoteToken = probe.remoteToken;
+                            }
+                            if (switcher.probeResult(fok, SystemClock.elapsedRealtime())
+                                    == ModeSwitcher.Action.GO_HOME) {
+                                switchMode(false);
+                            }
+                        }
+                    });
+                }
+            });
+        } catch (RuntimeException e) {
+            // executor was shut down
         }
     }
 
@@ -477,6 +626,12 @@ public class ViewerActivity extends Activity {
         remoteMode = false;
         showViews(false);
         updateBadge();
+        btnDetails.setVisibility(sessionLog.isEmpty() ? View.GONE : View.VISIBLE);
+        long now = SystemClock.elapsedRealtime();
+        if (!switcher.isStarted()) switcher.start(false, now);
+        pollOk = firstStatus != null;
+        streamState = MjpegView.STATE_CONNECTING;
+        switcher.localStream(false, now);
         video.setSource(cam.baseUrl() + Protocol.PATH_VIDEO, cam.authHeader());
         video.start();
         if (firstStatus != null) applyStatus(firstStatus);
@@ -491,10 +646,12 @@ public class ViewerActivity extends Activity {
         remoteMode = true;
         remotePhase = RemoteViewerSession.Phase.CHECKING;
         showViews(true);
+        btnDetails.setVisibility(View.VISIBLE);
+        if (!switcher.isStarted()) switcher.start(true, SystemClock.elapsedRealtime());
         stopAudio();
         applyScale();
         final RemoteViewerSession me = new RemoteViewerSession(this, main, cam, remoteVideo,
-                saverOn(), soundMuted(), new RemoteViewerSession.Listener() {
+                saverOn(), soundMuted(), sessionLog, new RemoteViewerSession.Listener() {
             @Override
             public void onPhase(RemoteViewerSession.Phase phase, String detail) {
                 if (remote == null || !viewing || destroyed) return;
@@ -502,6 +659,7 @@ public class ViewerActivity extends Activity {
                 remoteDetail = detail;
                 if (phase != RemoteViewerSession.Phase.CONNECTED) remoteRelay = null;
                 btnRetry.setVisibility(phase == RemoteViewerSession.Phase.TIMEOUT
+                        || phase == RemoteViewerSession.Phase.DENIED
                         || phase == RemoteViewerSession.Phase.ERROR ? View.VISIBLE : View.GONE);
                 updateStateText();
                 updateBadge();
@@ -571,6 +729,7 @@ public class ViewerActivity extends Activity {
         session++;
         main.removeCallbacks(pollTick);
         main.removeCallbacks(remoteBusyTimeout);
+        main.removeCallbacks(switchTick);
         stopAudio();
         if (video != null) video.stop();
         RemoteViewerSession r = remote;
@@ -618,11 +777,13 @@ public class ViewerActivity extends Activity {
                         public void run() {
                             if (!alive(s)) return;
                             pollInFlight = false;
+                            pollOk = ferr == null;
                             if (ferr != null) {
                                 if (ferr.isAuthError()) handleAuth();
                             } else if (gen == statusGen && !busy) {
                                 applyStatus(fst);
                             }
+                            if (viewing) reportLocalHealth();
                         }
                     });
                 }
@@ -710,9 +871,46 @@ public class ViewerActivity extends Activity {
             zoomBar.setMax(max);
             zoomBar.setProgress(Math.max(0, Math.min(max, st.optInt("zoom"))));
         }
+        updateWarnings(st);
         updateInfo();
         updateControls();
         updateAudio();
+    }
+
+    private void updateWarnings(JSONObject st) {
+        JSONArray a = st.optJSONArray("warnings");
+        List<String> codes = null;
+        if (a != null) {
+            codes = new ArrayList<String>();
+            for (int i = 0; i < a.length(); i++) codes.add(a.optString(i));
+        }
+        String text = warnings.update(codes, st.optInt("battery", -1),
+                st.optDouble("temperature", -1));
+        warningRow.setVisibility(text == null ? View.GONE : View.VISIBLE);
+        if (text != null) warningText.setText(text);
+    }
+
+    private void showDetails() {
+        if (destroyed || isFinishing()) return;
+        final String text = sessionLog.text();
+        if (dialog != null) dialog.dismiss();
+        dialog = new AlertDialog.Builder(this)
+                .setTitle("Session log")
+                .setMessage(text.length() == 0 ? "Nothing logged yet." : text)
+                .setNegativeButton("Close", null)
+                .setPositiveButton("Copy", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        ClipboardManager cm =
+                                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm == null) return;
+                        cm.setPrimaryClip(ClipData.newPlainText("PhoneCam session log",
+                                sessionLog.text()));
+                        toast("Copied");
+                    }
+                })
+                .create();
+        dialog.show();
     }
 
     private void updateStateText() {
@@ -731,7 +929,7 @@ public class ViewerActivity extends Activity {
                     color = 0xFFFFAB40;
                     break;
                 case OFFLINE:
-                    t = "Camera is offline – retrying";
+                    t = Diagnostics.offline(parseLong(remoteDetail), System.currentTimeMillis());
                     color = 0xFFFFAB40;
                     break;
                 case NETWORK:
@@ -739,11 +937,15 @@ public class ViewerActivity extends Activity {
                     color = 0xFFFFAB40;
                     break;
                 case TIMEOUT:
-                    t = "Couldn't connect";
+                    t = Diagnostics.timeout(remoteDetail);
+                    color = 0xFFFF5252;
+                    break;
+                case DENIED:
+                    t = Diagnostics.DENIED;
                     color = 0xFFFF5252;
                     break;
                 case ERROR:
-                    t = remoteErrorText(remoteDetail);
+                    t = Diagnostics.error(remoteDetail);
                     color = 0xFFFF5252;
                     break;
                 case CHECKING:
@@ -770,10 +972,12 @@ public class ViewerActivity extends Activity {
         stateView.setTextColor(color);
     }
 
-    static String remoteErrorText(String detail) {
-        if (detail == null || detail.length() == 0) return "Couldn't connect";
-        if (detail.equalsIgnoreCase("busy")) return "Camera is busy (too many viewers)";
-        return "Camera: " + detail;
+    private static long parseLong(String s) {
+        try {
+            return s == null ? 0 : Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     /** Top-right badge: Home / Away · Direct / Away · Relay / Camera offline. */

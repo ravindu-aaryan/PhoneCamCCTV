@@ -22,21 +22,28 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.phonecam.protocol.FirebaseRest;
 import com.phonecam.protocol.Protocol;
 import com.phonecam.protocol.RemotePairing;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** Launcher screen: discovered and saved cameras. */
 public class CameraListActivity extends Activity {
 
     private static final int ROW_HEADER = 0;
     private static final int ROW_CAMERA = 1;
+    private static final long PRESENCE_POLL_MS = 30000;
 
     private static final class Row {
         final int type;
@@ -70,6 +77,19 @@ public class CameraListActivity extends Activity {
     private TextView help;
     private ListView listView;
     private RowAdapter adapter;
+
+    private final Map<String, Presence> presence = new HashMap<String, Presence>(); // by token
+    private ExecutorService presenceExec; // non-null while the list is visible
+
+    private final Runnable presenceTick = new Runnable() {
+        @Override
+        public void run() {
+            if (presenceExec == null) return;
+            pollPresence();
+            adapter.notifyDataSetChanged(); // "last seen" ages even without news
+            main.postDelayed(this, PRESENCE_POLL_MS);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -126,11 +146,18 @@ public class CameraListActivity extends Activity {
     protected void onResume() {
         super.onResume();
         startScan();
+        presenceExec = Executors.newSingleThreadExecutor();
+        main.post(presenceTick);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        main.removeCallbacks(presenceTick);
+        if (presenceExec != null) {
+            presenceExec.shutdownNow();
+            presenceExec = null;
+        }
         discovery.stop();
         scanning = false;
     }
@@ -225,6 +252,55 @@ public class CameraListActivity extends Activity {
             }
         }
         return out;
+    }
+
+    // ---- outside access presence ----
+
+    /** Reads {@code cam} of every paired camera in the list, off the main thread. */
+    private void pollPresence() {
+        final ExecutorService ex = presenceExec;
+        if (ex == null) return;
+        final Map<String, String> paired = new LinkedHashMap<String, String>(); // token -> db
+        for (Row r : rows) {
+            if (r.cam != null && r.cam.hasRemote()) paired.put(r.cam.remoteToken, r.cam.remoteDb);
+        }
+        for (final Map.Entry<String, String> e : paired.entrySet()) {
+            final String token = e.getKey();
+            final String db = e.getValue();
+            ex.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final Presence p = readPresence(db, token);
+                    if (p == null) return; // unreachable: keep what we knew, it ages by itself
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (destroyed) return;
+                            presence.put(token, p);
+                            adapter.notifyDataSetChanged();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private static Presence readPresence(String db, String token) {
+        try {
+            String json = new FirebaseRest(db).get(Protocol.remoteRoot(token) + "/cam").trim();
+            if (json.equals("null")) return new Presence(0, -1, null);
+            JSONObject o = new JSONObject(json);
+            JSONArray a = o.optJSONArray("warnings");
+            List<String> codes = new ArrayList<String>();
+            if (a != null) {
+                for (int i = 0; i < a.length(); i++) codes.add(a.optString(i));
+            }
+            return new Presence(o.optLong("online", 0), o.optInt("battery", -1), codes);
+        } catch (IOException e) {
+            return null;
+        } catch (Exception e) {
+            return null; // bad address or unexpected reply
+        }
     }
 
     // ---- connecting ----
@@ -413,6 +489,7 @@ public class CameraListActivity extends Activity {
         CameraInfo c = pairingCamera(saved, r);
         CameraStore.save(this, c);
         refresh();
+        pollPresence();
         Toast.makeText(this, c.hasLan() ? "Pairing updated for " + c.name
                 : c.name + " added (away only)", Toast.LENGTH_LONG).show();
     }
@@ -524,8 +601,10 @@ public class CameraListActivity extends Activity {
             }
             ((TextView) v.findViewById(R.id.list_item_name)).setText(r.cam.name);
             String detail = r.cam.hasLan() ? r.cam.key() : "Away only";
-            if (r.cam.hasRemote()) detail += "  🌐";
-            if (r.online) detail += "  •  online";
+            Presence p = r.cam.hasRemote() ? presence.get(r.cam.remoteToken) : null;
+            if (r.cam.hasRemote() && (p == null || r.online)) detail += "  🌐";
+            String state = Presence.listText(r.online, p, System.currentTimeMillis());
+            if (state.length() > 0) detail += "  •  " + state;
             if (r.cam.authRequired || r.cam.password != null) detail += "  •  password";
             ((TextView) v.findViewById(R.id.list_item_detail)).setText(detail);
             return v;
