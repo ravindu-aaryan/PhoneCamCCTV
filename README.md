@@ -19,6 +19,14 @@ Android 5.0 or newer is needed.
   9:16 video that fills a portrait screen (Picture orientation on Auto).
 - **Fit / Fill button:** switch between the whole picture and filling the screen.
 - **Upright snapshots:** saved photos are the right way up, in Pictures/PhoneCam.
+- **Runs unattended:** the camera starts by itself after the phone restarts,
+  recovers from crashes, restarts a frozen camera and reconnects after Wi-Fi drops.
+- **Warnings:** the viewer tells you when the camera phone's battery is low, the
+  charger is unplugged or the phone is hot (it lowers quality to protect itself).
+- **Home ↔ Away switching:** the viewer moves to the internet when you leave home
+  and back to Wi-Fi when you return.
+- **Test outside access:** one button in the camera app checks the whole setup and
+  says in plain words what to fix.
 
 ## Watch from outside home
 
@@ -133,7 +141,11 @@ If the viewer finds nothing, or the browser says the site can't be reached:
   encrypted, so set a password. Outside access is encrypted from phone to
   phone, but the pairing code must stay private. Do not open the port to the
   internet.
-- **After a restart,** open PhoneCam Camera and press **Start camera** again.
+- **After a restart** the camera starts by itself ("Start automatically" is on
+  by default). On Android 14 and newer, Android may block this; you'll get a
+  notification instead, tap it to start the camera. On Xiaomi, Oppo, Vivo, Huawei
+  and Samsung phones, also allow **Autostart** for PhoneCam Camera in the phone's
+  settings.
 
 ## For developers
 

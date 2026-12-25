@@ -138,6 +138,12 @@ You only do Parts A to C once.
 
 ## If something does not work
 
+**First, run the self-test:** in PhoneCam Camera, open Outside access and tap
+**Test outside access**. Each line says what works (✓), what's risky (⚠) and what
+to fix (✗). In the viewer, when Away mode fails, tap **Details** → **Copy** to get
+a log you can send for help.
+
+
 - **"Camera offline"**: the old phone has no internet, the camera app is
   stopped, or the Firebase address is wrong. Check each one.
 - **"Couldn't connect" when you are outside**: check the TURN details in
