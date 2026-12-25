@@ -3,6 +3,8 @@ package com.phonecam.cctv;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
@@ -14,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -23,8 +26,10 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.phonecam.protocol.FirebaseRest;
 import com.phonecam.protocol.Protocol;
 
+import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -35,6 +40,8 @@ import java.util.List;
 import java.util.Set;
 
 public class MainActivity extends Activity {
+
+    static final String EXTRA_AUTOSTART = "autostart";
 
     private static final int REQUEST_PERMISSIONS = 1;
     private static final int[] HEIGHTS = {480, 720, 1080};
@@ -77,6 +84,9 @@ public class MainActivity extends Activity {
     private Button shareCode;
     private Button resetPairing;
     private TextView remoteStatus;
+    private CheckBox autostartBox;
+    private Button testButton;
+    private boolean autostartRequested;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,6 +112,8 @@ public class MainActivity extends Activity {
         shareCode = findViewById(R.id.share_code);
         resetPairing = findViewById(R.id.reset_pairing);
         remoteStatus = findViewById(R.id.remote_status);
+        autostartBox = findViewById(R.id.autostart);
+        testButton = findViewById(R.id.test_remote);
 
         cameraChoice.setAdapter(adapter(new String[]{"Back camera", "Front camera"}));
         resolution.setAdapter(adapter(HEIGHT_LABELS));
@@ -139,9 +151,17 @@ public class MainActivity extends Activity {
         });
         shareCode.setOnClickListener(v -> sharePairingCode());
         resetPairing.setOnClickListener(v -> confirmResetPairing());
+        testButton.setOnClickListener(v -> testOutsideAccess());
+        autostartBox.setChecked(prefs.getBoolean(CameraService.KEY_AUTOSTART, true));
+        autostartBox.setOnCheckedChangeListener((button, checked) ->
+                getSharedPreferences(CameraService.PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(CameraService.KEY_AUTOSTART, checked).apply());
+        takeAutostart(getIntent());
 
         toggle.setOnClickListener(v -> {
             if (CameraService.running) {
+                getSharedPreferences(CameraService.PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(CameraService.KEY_WAS_RUNNING, false).apply();
                 stopService(new Intent(this, CameraService.class));
                 ui.postDelayed(this::refresh, 300);
             } else {
@@ -154,6 +174,32 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         ui.post(refresher);
+        if (autostartRequested) {
+            autostartRequested = false;
+            if (!CameraService.running) {
+                startCameraIfAllowed();
+            } else if (CameraService.cameraBlocked) {
+                // Restarting from the visible app gives the service access to the camera.
+                stopService(new Intent(this, CameraService.class));
+                ui.postDelayed(this::startCameraIfAllowed, 800);
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        takeAutostart(intent);
+    }
+
+    /** Remembers the request of the "tap to start" notification, once. */
+    private void takeAutostart(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra(EXTRA_AUTOSTART, false)) return;
+        intent.removeExtra(EXTRA_AUTOSTART);
+        // A relaunch from the recent apps list carries the old extra again: ignore that.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            autostartRequested = true;
+        }
     }
 
     @Override
@@ -291,6 +337,7 @@ public class MainActivity extends Activity {
         turnKeyId.setEnabled(!on);
         turnKeyToken.setEnabled(!on);
         resetPairing.setEnabled(!on);
+        autostartBox.setEnabled(!on);
         remoteStatus.setText(remoteLine(on));
 
         if (on) {
@@ -370,6 +417,91 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "Could not share the code: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
+    }
+
+    /** Runs the checks of docs/RELIABILITY.md section 5 with what is typed in the fields. */
+    private void testOutsideAccess() {
+        SharedPreferences prefs = getSharedPreferences(CameraService.PREFS, MODE_PRIVATE);
+        final OutsideTest.Input in = new OutsideTest.Input();
+        in.password = password.getText().toString();
+        String typed = remoteDb.getText().toString().trim();
+        String normalized = RemoteSettings.normalizeDb(typed);
+        in.db = normalized != null ? normalized : typed;
+        in.token = RemoteSettings.ensureToken(prefs);
+        in.turnKeyId = turnKeyId.getText().toString();
+        in.turnKeyToken = turnKeyToken.getText().toString();
+        if (CameraService.running && prefs.getBoolean(RemoteSettings.KEY_ENABLED, false)) {
+            in.cameraState = RemoteAccess.uiState;
+        }
+        in.now = System.currentTimeMillis();
+
+        testButton.setEnabled(false);
+        testButton.setText("Testing\u2026");
+        new Thread(() -> {
+            String result;
+            try {
+                StringBuilder sb = new StringBuilder();
+                for (OutsideTest.Line line : OutsideTest.run(in, realNet(in.db))) {
+                    sb.append(line).append('\n');
+                }
+                result = sb.toString().trim();
+            } catch (Exception e) {
+                result = "\u2717 The test failed: " + e.getMessage();
+            }
+            final String text = result;
+            // The report never contains the password, pairing token or API token.
+            final String report = "PhoneCam outside access test\nAndroid "
+                    + Build.VERSION.RELEASE + ", " + Build.MANUFACTURER + " " + Build.MODEL
+                    + "\nDatabase: " + OutsideTest.host(in.db) + "\n" + text;
+            ui.post(() -> showTestResult(text, report));
+        }, "outside-test").start();
+    }
+
+    private void showTestResult(String text, String report) {
+        testButton.setEnabled(true);
+        testButton.setText("Test outside access");
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("Outside access test")
+                    .setMessage(text)
+                    .setPositiveButton("Copy report", (DialogInterface d, int which) -> {
+                        ClipboardManager clipboard =
+                                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        clipboard.setPrimaryClip(ClipData.newPlainText("PhoneCam report", report));
+                        Toast.makeText(this, "Report copied.", Toast.LENGTH_SHORT).show();
+                    })
+                    .setNegativeButton("Close", null)
+                    .show();
+        } catch (Exception e) {
+            Log.w("PhoneCamCCTV", "Could not show the test result", e);
+        }
+    }
+
+    private static OutsideTest.Net realNet(String db) {
+        // Only used when the address passed the format check, so the constructor gets a URL.
+        final FirebaseRest rest = new FirebaseRest(db);
+        return new OutsideTest.Net() {
+            @Override
+            public void put(String path, String json) throws IOException {
+                rest.put(path, json);
+            }
+
+            @Override
+            public String get(String path) throws IOException {
+                return rest.get(path);
+            }
+
+            @Override
+            public void delete(String path) throws IOException {
+                rest.delete(path);
+            }
+
+            @Override
+            public String turn(String keyId, String apiToken) throws IOException {
+                return new TurnCredentials.HttpFetcher().fetch(keyId, apiToken);
+            }
+        };
     }
 
     private void confirmResetPairing() {

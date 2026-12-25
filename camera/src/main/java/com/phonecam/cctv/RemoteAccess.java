@@ -94,7 +94,12 @@ final class RemoteAccess {
             new ScheduledThreadPoolExecutor(1, named("remote-timer"));
 
     private RemoteSignaling signaling;
-    private FirebaseRest.Stream stream;
+    private final Object streamLock = new Object();
+    private FirebaseRest.Stream stream; // guarded by streamLock
+    private final Object beatLock = new Object();
+    private int beatGeneration; // guarded by beatLock
+    private ScheduledFuture<?> nextBeat; // guarded by beatLock
+    private volatile boolean removePresence = true;
 
     private volatile boolean running;
     private volatile boolean presenceOk;
@@ -162,7 +167,7 @@ final class RemoteAccess {
             io.execute(new Runnable() {
                 @Override
                 public void run() {
-                    beat();
+                    beat(0);
                 }
             });
             if (turn.configured()) {
@@ -174,6 +179,19 @@ final class RemoteAccess {
                     }
                 });
             }
+            openStream();
+        } catch (Throwable t) {
+            Log.w(TAG, "Remote access could not start", t);
+            presenceError = "could not start";
+            publishUi();
+        }
+    }
+
+    /** Call with no other lock held; replaces a running stream. */
+    private void openStream() {
+        synchronized (streamLock) {
+            if (!running) return;
+            if (stream != null) stream.close();
             stream = rest.stream(root + "/req", new FirebaseRest.Listener() {
                 @Override
                 public void onEvent(String event, String path, String dataJson) {
@@ -200,16 +218,43 @@ final class RemoteAccess {
                     publishUi();
                 }
             });
-        } catch (Throwable t) {
-            Log.w(TAG, "Remote access could not start", t);
-            presenceError = "could not start";
-            publishUi();
+        }
+    }
+
+    /** The network changed: new request stream and presence now, without waiting for back-off. */
+    void reconnectNow() {
+        if (!running) return;
+        final int generation;
+        synchronized (beatLock) {
+            generation = ++beatGeneration;
+            if (nextBeat != null) nextBeat.cancel(false);
+        }
+        try {
+            io.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        openStream();
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Reconnect failed", t);
+                    }
+                    beat(generation);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // stopping
         }
     }
 
     /** Stops everything in the background; returns at once. */
     void stop() {
+        stop(true);
+    }
+
+    /** With false the presence entry stays, for a restart that writes it again at once. */
+    void stop(boolean deletePresence) {
         if (!running) return;
+        removePresence = deletePresence;
         running = false;
         resetUi();
         Thread t = new Thread(new Runnable() {
@@ -224,7 +269,9 @@ final class RemoteAccess {
 
     private void shutdown() {
         try {
-            if (stream != null) stream.close();
+            synchronized (streamLock) {
+                if (stream != null) stream.close();
+            }
         } catch (Throwable e) {
             Log.w(TAG, "Stream close failed: " + e);
         }
@@ -253,7 +300,7 @@ final class RemoteAccess {
             Log.w(TAG, "WebRTC shutdown failed: " + e);
         }
         try {
-            rest.delete(root + "/cam"); // the viewer sees "offline" at once
+            if (removePresence) rest.delete(root + "/cam"); // the viewer sees "offline" at once
         } catch (Throwable e) {
             Log.w(TAG, "Could not remove presence: " + e);
         }
@@ -262,14 +309,21 @@ final class RemoteAccess {
 
     // ------------------------------------------------------------------ presence
 
-    private void beat() {
+    private void beat(final int generation) {
         if (!running) return;
+        synchronized (beatLock) {
+            if (generation != beatGeneration) return; // replaced by reconnectNow()
+        }
         boolean ok = false;
         try {
             JSONObject cam = new JSONObject();
             cam.put("online", System.currentTimeMillis());
             cam.put("name", name);
             cam.put("v", Protocol.REMOTE_VERSION);
+            JSONObject status = host.status();
+            for (String key : new String[] {"battery", "charging", "warnings"}) {
+                cam.put(key, status.opt(key));
+            }
             rest.put(root + "/cam", cam.toString());
             presenceOk = true;
             presenceError = null;
@@ -281,24 +335,27 @@ final class RemoteAccess {
         }
         publishUi();
         long next = ok ? Protocol.PRESENCE_INTERVAL_MS : 15_000;
-        try {
-            timers.schedule(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        io.execute(new Runnable() {
-                            @Override
-                            public void run() {
-                                beat();
-                            }
-                        });
-                    } catch (RejectedExecutionException ignored) {
-                        // stopping
+        synchronized (beatLock) {
+            if (generation != beatGeneration) return;
+            try {
+                nextBeat = timers.schedule(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            io.execute(new Runnable() {
+                                @Override
+                                public void run() {
+                                    beat(generation);
+                                }
+                            });
+                        } catch (RejectedExecutionException ignored) {
+                            // stopping
+                        }
                     }
-                }
-            }, next, TimeUnit.MILLISECONDS);
-        } catch (RejectedExecutionException ignored) {
-            // stopping
+                }, next, TimeUnit.MILLISECONDS);
+            } catch (RejectedExecutionException ignored) {
+                // stopping
+            }
         }
     }
 

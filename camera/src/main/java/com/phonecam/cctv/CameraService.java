@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -20,6 +21,9 @@ import android.view.OrientationEventListener;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -29,6 +33,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
@@ -40,6 +45,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -63,6 +73,17 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
     public static volatile boolean running;
     public static volatile String lastError;
+    public static final String KEY_AUTOSTART = "autostart";
+    public static final String KEY_WAS_RUNNING = "was_running";
+    static final String KEY_LAST_CRASH_TIME = "last_crash_time";
+    static final String KEY_LAST_CRASH = "last_crash";
+    static final String KEY_RESTARTS = "restart_times";
+    static final String KEY_RESTART_BLOCKED = "restart_blocked";
+    /** Set on the start intent when nobody pressed Start (boot, crash restart). */
+    static final String EXTRA_AUTO = "auto";
+
+    /** An automatic start runs but Android gives it no picture: opening the app fixes it. */
+    static volatile boolean cameraBlocked;
     /** Number of open /audio connections, for the settings screen. */
     public static volatile int audioListeners;
 
@@ -70,6 +91,9 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private static final String CHANNEL = "camera";
     private static final int NOTIFICATION_ID = 1;
     private static final int JPEG_QUALITY = 70;
+    private static final long WATCHDOG_MS = 10_000;
+    private static final long NETWORK_DEBOUNCE_MS = 3_000;
+    private static final long NO_PICTURE_ALERT_MS = 30_000;
 
     private final FrameHub hub = new FrameHub();
     private final AudioHub audioHub = new AudioHub();
@@ -83,6 +107,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
     private HandlerThread cameraThread;
     private Handler cameraHandler;
+    private final Handler main = new Handler(Looper.getMainLooper());
     private MjpegServer server;
     private DiscoveryResponder discovery;
     private NsdManager nsdManager;
@@ -121,6 +146,25 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     private boolean hasBack;
     private boolean hasFront;
 
+    // Watchdog, network and heat state (main thread unless volatile).
+    private Thread watchdog;
+    private int servicePort;
+    private boolean automaticStart;
+    private boolean noPictureAlerted;
+    private long remoteErrorSince = HealthRules.NONE;
+    private String networkSignature = "";
+    private boolean networkLost;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private BroadcastReceiver connectivityReceiver;
+    private String notificationText;
+    private long startedAtMs;
+    private volatile boolean throttled;
+    private volatile long lastFrameMs;
+    private volatile long openRequestedMs;
+    private volatile boolean reopening;
+    private volatile long cameraRestartedMs = HealthRules.NONE;
+    private volatile long crashRecoveredMs = HealthRules.NONE;
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -128,31 +172,64 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            prefs.edit().putBoolean(KEY_WAS_RUNNING, false).apply();
             stopSelf();
             return START_NOT_STICKY;
         }
-        if (started) return START_NOT_STICKY;
-        started = true;
-        lastError = null;
-
-        try {
-            Notification n = buildNotification();
-            if (Build.VERSION.SDK_INT >= 30) {
-                int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-                if (hasMicPermission()) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-                startForeground(NOTIFICATION_ID, n, type);
-            } else if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
-            } else {
-                startForeground(NOTIFICATION_ID, n);
+        if (started) {
+            // Every startForegroundService() wants to see startForeground() again.
+            try {
+                goForeground();
+            } catch (Exception e) {
+                Log.w(TAG, "Could not refresh the notification", e);
             }
+            return START_STICKY;
+        }
+        // A null intent is Android restarting us after the process was killed.
+        boolean auto = intent == null || intent.getBooleanExtra(EXTRA_AUTO, false);
+        if (intent == null) {
+            if (!prefs.getBoolean(KEY_WAS_RUNNING, false)) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            long blocked = System.currentTimeMillis() - prefs.getLong(KEY_RESTART_BLOCKED, 0);
+            if (blocked >= 0 && blocked < RestartLimiter.WINDOW_MS) {
+                AutoStart.notifyStopped(this);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
+        started = true;
+        automaticStart = auto;
+        lastError = null;
+        cameraBlocked = false;
+        startedAtMs = SystemClock.elapsedRealtime();
+        long crashAge = System.currentTimeMillis() - prefs.getLong(KEY_LAST_CRASH_TIME, 0);
+        if (auto && crashAge >= 0 && crashAge < HealthRules.EVENT_WARNING_MS) {
+            crashRecoveredMs = startedAtMs - crashAge;
+        }
+
+        if (auto && !AutoStart.hasCameraPermission(this)) {
+            // Still honour the foreground contract if possible before giving up.
+            try {
+                goForeground();
+            } catch (Exception e) {
+                Log.w(TAG, "Foreground start refused", e);
+            }
+            AutoStart.notifyStopped(this);
+            fail("Camera permission is missing");
+            return START_NOT_STICKY;
+        }
+        try {
+            goForeground();
         } catch (Exception e) {
+            if (auto) AutoStart.notifyStopped(this);
             fail("Could not start in the background: " + e.getMessage());
             return START_NOT_STICKY;
         }
 
-        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         int port = prefs.getInt(KEY_PORT, 8080);
         String password = prefs.getString(KEY_PASSWORD, "");
         servicePassword = password == null ? "" : password;
@@ -175,9 +252,16 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         try {
             server.start();
         } catch (Exception e) {
+            if (auto) AutoStart.notifyStopped(this);
             fail("Port " + port + " is not available. Choose another port.");
             return START_NOT_STICKY;
         }
+
+        servicePort = port;
+        SharedPreferences.Editor state = prefs.edit().putBoolean(KEY_WAS_RUNNING, true);
+        if (!auto) state.remove(KEY_RESTART_BLOCKED);
+        state.apply();
+        AutoStart.cancelStopped(this);
 
         acquireLocks();
         startDiscovery(port, !password.isEmpty());
@@ -185,17 +269,44 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         cameraThread = new HandlerThread("camera");
         cameraThread.start();
         cameraHandler = new Handler(cameraThread.getLooper());
+        openRequestedMs = SystemClock.elapsedRealtime();
+        throttled = HealthRules.throttle(false,
+                HealthRules.temperature(readBattery()[2]));
         cameraHandler.post(this::openCamera);
 
         startRemote(prefs);
         running = true;
-        return START_NOT_STICKY;
+        networkSignature = currentNetworkSignature();
+        startNetworkWatch();
+        startWatchdog();
+        updateNotification();
+        return START_STICKY;
+    }
+
+    private void goForeground() {
+        Notification n = buildNotification();
+        if (Build.VERSION.SDK_INT >= 30) {
+            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+            if (hasMicPermission()) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            startForeground(NOTIFICATION_ID, n, type);
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA);
+        } else {
+            startForeground(NOTIFICATION_ID, n);
+        }
     }
 
     @Override
     public void onDestroy() {
         running = false;
+        cameraBlocked = false;
         audioListeners = 0;
+        if (watchdog != null) {
+            watchdog.interrupt();
+            watchdog = null;
+        }
+        stopNetworkWatch();
+        main.removeCallbacksAndMessages(null);
         if (orientationListener != null) {
             orientationListener.disable();
             orientationListener = null;
@@ -230,6 +341,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
     private void openCamera() {
         if (stopped || camera != null) return;
+        reopening = false;
+        openRequestedMs = SystemClock.elapsedRealtime();
         try {
             int id = findCameraId(useFront);
             camera = Camera.open(id);
@@ -239,7 +352,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             openFront = ci.facing == Camera.CameraInfo.CAMERA_FACING_FRONT;
             Camera.Parameters p = camera.getParameters();
 
-            Camera.Size size = chooseSize(p.getSupportedPreviewSizes(), targetHeight);
+            Camera.Size size = chooseSize(p.getSupportedPreviewSizes(), effectiveHeight());
             p.setPreviewSize(size.width, size.height);
             p.setPreviewFormat(ImageFormat.NV21);
             List<String> focus = p.getSupportedFocusModes();
@@ -271,6 +384,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
                 restartCameraSoon();
             });
             camera.startPreview();
+            openRequestedMs = SystemClock.elapsedRealtime();
+            applyFrameInterval();
             if (torchOn) applyTorch(true);
             lastError = null;
         } catch (Exception e) {
@@ -339,7 +454,10 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
 
     private void restartCameraSoon() {
         releaseCamera();
-        if (!stopped) cameraHandler.postDelayed(this::openCamera, 3000);
+        if (!stopped) {
+            reopening = true;
+            cameraHandler.postDelayed(this::openCamera, 3000);
+        }
     }
 
     private void releaseCamera() {
@@ -390,6 +508,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
     public void onPreviewFrame(byte[] data, Camera cam) {
         if (data == null) return;
         long now = SystemClock.elapsedRealtime();
+        lastFrameMs = now;
         // Only spend CPU (and battery) on encoding when someone is watching.
         if (!paused && hub.framesWanted() && now - lastEncodeMs >= minFrameIntervalMs
                 && data.length >= frameWidth * frameHeight * 3 / 2) {
@@ -647,7 +766,7 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         if (fpsParam != null) {
             int f = Integer.parseInt(fpsParam.trim());
             fps = f;
-            minFrameIntervalMs = 1000 / f;
+            applyFrameInterval();
             edit.putInt(KEY_FPS, f);
             save = true;
         }
@@ -735,6 +854,11 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
             int[] battery = readBattery();
             o.put("battery", battery[0]);
             o.put("charging", battery[1] != 0);
+            double temp = HealthRules.temperature(battery[2]);
+            o.put("temperature", temp);
+            o.put("warnings", new JSONArray(warnings(battery)));
+            o.put("throttled", throttled);
+            o.put("uptime", (SystemClock.elapsedRealtime() - startedAtMs) / 1000);
             String err = lastError;
             o.put("error", err == null ? JSONObject.NULL : err);
         } catch (JSONException e) {
@@ -841,19 +965,276 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         }
     }
 
-    /** Returns {percent or -1, charging 0|1}. */
+    /** Returns {percent or -1, plugged 0|1, temperature in tenths of a degree or -1}. */
     private int[] readBattery() {
         try {
             Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-            if (b == null) return new int[]{-1, 0};
+            if (b == null) return new int[]{-1, 0, -1};
             int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             int scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
             int plugged = b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+            int temp = b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
             int pct = (level < 0 || scale <= 0) ? -1 : Math.max(0, Math.min(100, level * 100 / scale));
-            return new int[]{pct, plugged != 0 ? 1 : 0};
+            return new int[]{pct, plugged != 0 ? 1 : 0, temp};
         } catch (Exception e) {
-            return new int[]{-1, 0};
+            return new int[]{-1, 0, -1};
         }
+    }
+
+    private List<String> warnings(int[] battery) {
+        return HealthRules.warnings(battery[0], battery[1] != 0,
+                HealthRules.temperature(battery[2]), cameraRestartedMs, crashRecoveredMs,
+                SystemClock.elapsedRealtime());
+    }
+
+    // --------------------------------------------------------- heat protection
+
+    private int effectiveHeight() {
+        return throttled ? Math.min(targetHeight, HealthRules.THROTTLED_HEIGHT) : targetHeight;
+    }
+
+    private void applyFrameInterval() {
+        int f = throttled ? Math.min(fps, HealthRules.THROTTLED_FPS) : fps;
+        minFrameIntervalMs = 1000 / f;
+    }
+
+    /** Applies or lifts the temporary cap. The user's settings are not changed. Camera thread. */
+    private void onThrottleChanged() {
+        applyFrameInterval();
+        if (stopped || camera == null) return; // the next openCamera() uses the new size
+        int oldZoom = zoom;
+        releaseCamera();
+        openCamera();
+        applyZoom(oldZoom);
+    }
+
+    // ---------------------------------------------------------------- watchdog
+
+    private void startWatchdog() {
+        watchdog = new Thread(() -> {
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    Thread.sleep(WATCHDOG_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                // The checks run on the main thread, like start and stop, so they cannot race.
+                main.post(this::watchdogTick);
+            }
+        }, "watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+    }
+
+    private void watchdogTick() {
+        if (!running) return;
+        guard("camera", this::checkFrames);
+        guard("server", this::checkServer);
+        guard("remote", this::checkRemote);
+        guard("network", () -> {
+            if (!currentNetworkSignature().equals(networkSignature)) onNetworkEvent();
+        });
+        guard("heat", this::checkHeat);
+        guard("notification", this::updateNotification);
+    }
+
+    private static void guard(String what, Runnable check) {
+        try {
+            check.run();
+        } catch (Throwable t) {
+            Log.w(TAG, "Watchdog " + what + " check failed", t);
+        }
+    }
+
+    private void checkFrames() {
+        long now = SystemClock.elapsedRealtime();
+        boolean gotPicture = lastFrameMs != 0;
+        if (gotPicture) {
+            if (noPictureAlerted) AutoStart.cancelStopped(this);
+            noPictureAlerted = false;
+            cameraBlocked = false;
+        } else if (automaticStart && !noPictureAlerted && now - startedAtMs >= NO_PICTURE_ALERT_MS) {
+            // Android 11+ may refuse the camera to a service started in the background.
+            noPictureAlerted = true;
+            cameraBlocked = true;
+            AutoStart.notifyStopped(this);
+        }
+        if (HealthRules.frameStalled(running, reopening, lastFrameMs, openRequestedMs, now)) {
+            Log.w(TAG, "No camera frames, reopening");
+            openRequestedMs = now;
+            cameraRestartedMs = now;
+            cameraHandler.post(() -> {
+                if (stopped) return;
+                try {
+                    releaseCamera();
+                    openCamera();
+                } catch (Exception e) {
+                    Log.w(TAG, "Camera restart failed", e);
+                }
+            });
+        }
+    }
+
+    private void checkServer() {
+        if (server.isAlive()) return;
+        Log.w(TAG, "HTTP server stopped, restarting");
+        server.stop();
+        MjpegServer fresh = new MjpegServer(servicePort, servicePassword, hub, audioHub, this);
+        try {
+            fresh.start();
+            server = fresh;
+        } catch (Exception e) {
+            Log.w(TAG, "HTTP server restart failed, will retry", e);
+        }
+    }
+
+    private void checkRemote() {
+        RemoteAccess r = remote;
+        String state = r != null ? r.state() : RemoteAccess.uiState;
+        long now = SystemClock.elapsedRealtime();
+        if (!"error".equals(state)) {
+            remoteErrorSince = HealthRules.NONE;
+        } else if (remoteErrorSince == HealthRules.NONE) {
+            remoteErrorSince = now;
+        } else if (HealthRules.remoteNeedsRestart(remoteErrorSince, now)) {
+            Log.w(TAG, "Outside access stuck in error, restarting");
+            remoteErrorSince = HealthRules.NONE;
+            remote = null;
+            if (r != null) r.stop(false);
+            startRemote(getSharedPreferences(PREFS, MODE_PRIVATE));
+        }
+    }
+
+    private void checkHeat() {
+        boolean now = HealthRules.throttle(throttled,
+                HealthRules.temperature(readBattery()[2]));
+        if (now == throttled) return;
+        throttled = now;
+        Log.i(TAG, "Heat protection " + (now ? "on" : "off"));
+        cameraHandler.post(() -> {
+            try {
+                onThrottleChanged();
+            } catch (Exception e) {
+                Log.w(TAG, "Heat protection change failed", e);
+            }
+        });
+    }
+
+    private void updateNotification() {
+        int[] battery = readBattery();
+        String text = HealthRules.notificationText(warnings(battery), throttled, battery[0],
+                HealthRules.temperature(battery[2]));
+        if (text == null ? notificationText == null : text.equals(notificationText)) return;
+        notificationText = text;
+        NotificationManager nm =
+                (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification());
+    }
+
+    // ---------------------------------------------------------------- network
+
+    private final Runnable networkSettled = () -> {
+        if (!running) return;
+        try {
+            String now = currentNetworkSignature();
+            if (!networkLost && now.equals(networkSignature)) return;
+            networkLost = false;
+            networkSignature = now;
+            Log.i(TAG, "Network changed");
+            stopDiscovery();
+            startDiscovery(servicePort, !servicePassword.isEmpty());
+            RemoteAccess r = remote;
+            if (r != null) r.reconnectNow();
+        } catch (Throwable t) {
+            Log.w(TAG, "Network change handling failed", t);
+        }
+    };
+
+    /** Debounced by 3 s. Main thread. */
+    private void onNetworkEvent() {
+        main.removeCallbacks(networkSettled);
+        main.postDelayed(networkSettled, NETWORK_DEBOUNCE_MS);
+    }
+
+    private void startNetworkWatch() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24) {
+                ConnectivityManager cm =
+                        (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        main.post(CameraService.this::onNetworkEvent);
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        main.post(() -> {
+                            networkLost = true;
+                            onNetworkEvent();
+                        });
+                    }
+
+                    @Override
+                    public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                        main.post(CameraService.this::onNetworkEvent);
+                    }
+                };
+                cm.registerDefaultNetworkCallback(networkCallback);
+            } else {
+                connectivityReceiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context, Intent intent) {
+                        try {
+                            if (intent.getBooleanExtra(
+                                    ConnectivityManager.EXTRA_NO_CONNECTIVITY, false)) {
+                                networkLost = true;
+                            }
+                            onNetworkEvent();
+                        } catch (Exception e) {
+                            Log.w(TAG, "Connectivity broadcast failed", e);
+                        }
+                    }
+                };
+                registerReceiver(connectivityReceiver,
+                        new IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot watch the network", e);
+        }
+    }
+
+    private void stopNetworkWatch() {
+        try {
+            if (Build.VERSION.SDK_INT >= 24 && networkCallback != null) {
+                ((ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE))
+                        .unregisterNetworkCallback(networkCallback);
+            }
+            if (connectivityReceiver != null) unregisterReceiver(connectivityReceiver);
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot stop watching the network", e);
+        }
+        networkCallback = null;
+        connectivityReceiver = null;
+    }
+
+    /** The IPv4 addresses of all interfaces that are up: changes when the network does. */
+    private static String currentNetworkSignature() {
+        List<String> found = new ArrayList<>();
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof Inet4Address) {
+                        found.add(ni.getName() + "=" + a.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot list network addresses", e);
+        }
+        Collections.sort(found);
+        return found.toString();
     }
 
     private void detectCameras() {
@@ -985,7 +1366,8 @@ public class CameraService extends Service implements Camera.PreviewCallback, Mj
         }
         b.setSmallIcon(R.drawable.ic_stat_cam)
                 .setContentTitle("PhoneCam CCTV is on")
-                .setContentText("The camera is being shared on your Wi-Fi")
+                .setContentText(notificationText != null ? notificationText
+                        : "The camera is being shared on your Wi-Fi")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .addAction(new Notification.Action.Builder(

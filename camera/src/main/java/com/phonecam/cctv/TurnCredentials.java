@@ -218,7 +218,7 @@ final class TurnCredentials {
                     os.close();
                 }
                 int code = c.getResponseCode();
-                if (code / 100 != 2) throw new IOException("HTTP " + code);
+                if (code / 100 != 2) throw new OutsideTest.HttpError(code);
                 return readAll(c.getInputStream());
             } finally {
                 c.disconnect();

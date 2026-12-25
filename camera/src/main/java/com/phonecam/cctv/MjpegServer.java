@@ -1,6 +1,7 @@
 package com.phonecam.cctv;
 
 import android.util.Base64;
+import android.util.Log;
 
 import com.phonecam.protocol.Protocol;
 import com.phonecam.protocol.WavFormat;
@@ -70,6 +71,7 @@ public final class MjpegServer {
 
     private volatile boolean running;
     private ServerSocket serverSocket;
+    private Thread acceptThread;
 
     public MjpegServer(int port, String password, FrameHub hub, AudioHub audioHub,
                        Controls controls) {
@@ -88,7 +90,14 @@ public final class MjpegServer {
         running = true;
         Thread t = new Thread(this::acceptLoop, "http-accept");
         t.setDaemon(true);
+        acceptThread = t;
         t.start();
+    }
+
+    /** False once stopped, or when the accept loop has died. */
+    boolean isAlive() {
+        Thread t = acceptThread;
+        return running && t != null && t.isAlive();
     }
 
     public void stop() {
@@ -102,13 +111,25 @@ public final class MjpegServer {
     }
 
     private void acceptLoop() {
+        try {
+            acceptClients();
+        } catch (Throwable t) {
+            Log.w("PhoneCamCCTV", "HTTP accept loop failed", t); // the watchdog restarts us
+        }
+    }
+
+    private void acceptClients() {
+        int failures = 0;
         while (running) {
             final Socket s;
             try {
                 s = serverSocket.accept();
+                failures = 0;
             } catch (IOException e) {
-                if (running) continue;
-                return;
+                // A closed or persistently failing socket ends the loop instead of spinning.
+                if (!running || serverSocket.isClosed() || ++failures > 50) return;
+                android.os.SystemClock.sleep(100);
+                continue;
             }
             if (clients.size() >= MAX_CLIENTS) {
                 closeQuietly(s);
